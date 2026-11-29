@@ -530,11 +530,81 @@ ipv6_iface_pattern() {
   echo "${pattern}"
 }
 
+ipv6_iface_excluded() {
+  local name="$1" pattern
+  [ -z "${ipv6_disable_exclude[*]:-}" ] && return 1
+  for pattern in "${ipv6_disable_exclude[@]}"; do
+    [ -n "${pattern}" ] || continue
+    case "$name" in
+      $pattern) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+ipv6_filter_disable() {
+  {
+    while ${SYS_IP6TABLES} -w 100 -t filter -D OUTPUT -j IPV6_DISABLE; do :; done
+    ${SYS_IP6TABLES} -w 100 -t filter -F IPV6_DISABLE
+    ${SYS_IP6TABLES} -w 100 -t filter -X IPV6_DISABLE
+
+    if [ -s "${ipv6_filter_fwd_state}" ]; then
+      while IFS= read -r ap; do
+        [ -n "${ap}" ] || continue
+        while ${SYS_IP6TABLES} -w 100 -t filter -D FORWARD -i "${ap}" -j IPV6_DISABLE_FWD; do :; done
+      done < "${ipv6_filter_fwd_state}"
+    else
+      for ap in "${ap_list[@]}"; do
+        while ${SYS_IP6TABLES} -w 100 -t filter -D FORWARD -i "${ap}" -j IPV6_DISABLE_FWD; do :; done
+      done
+    fi
+    rm -f "${ipv6_filter_fwd_state}"
+
+    ${SYS_IP6TABLES} -w 100 -t filter -F IPV6_DISABLE_FWD
+    ${SYS_IP6TABLES} -w 100 -t filter -X IPV6_DISABLE_FWD
+  } >/dev/null 2>&1
+}
+
+ipv6_filter_enable() {
+  if ${SYS_IP6TABLES} -w 100 -t filter -C OUTPUT -j IPV6_DISABLE 2>/dev/null && \
+     [ -f "${ipv6_filter_fwd_state}" ] && \
+     ${SYS_IP6TABLES} -w 100 -t filter -S IPV6_DISABLE_FWD >/dev/null 2>&1; then
+    return 0
+  fi
+  ipv6_filter_disable
+  {
+    ${SYS_IP6TABLES} -w 100 -t filter -N IPV6_DISABLE
+    ${SYS_IP6TABLES} -w 100 -t filter -F IPV6_DISABLE
+    # Allow system, IMS, radio and netd UIDs; block only app UIDs.
+    ${SYS_IP6TABLES} -w 100 -t filter -A IPV6_DISABLE -m owner --uid-owner 0-9999 -j RETURN
+    if [ -n "${box_user}" ]; then
+      ${SYS_IP6TABLES} -w 100 -t filter -A IPV6_DISABLE -m owner --uid-owner "${box_user}" -j RETURN
+    fi
+    ${SYS_IP6TABLES} -w 100 -t filter -A IPV6_DISABLE -p tcp -j REJECT --reject-with tcp-reset
+    ${SYS_IP6TABLES} -w 100 -t filter -A IPV6_DISABLE -j REJECT --reject-with icmp6-port-unreachable
+    ${SYS_IP6TABLES} -w 100 -t filter -C OUTPUT -j IPV6_DISABLE 2>/dev/null || \
+      ${SYS_IP6TABLES} -w 100 -t filter -I OUTPUT 1 -j IPV6_DISABLE
+
+    ${SYS_IP6TABLES} -w 100 -t filter -N IPV6_DISABLE_FWD
+    ${SYS_IP6TABLES} -w 100 -t filter -F IPV6_DISABLE_FWD
+    ${SYS_IP6TABLES} -w 100 -t filter -A IPV6_DISABLE_FWD -j REJECT --reject-with icmp6-port-unreachable
+
+    : > "${ipv6_filter_fwd_state}"
+    for ap in "${ap_list[@]}"; do
+      ${SYS_IP6TABLES} -w 100 -t filter -I FORWARD 1 -i "${ap}" -j IPV6_DISABLE_FWD
+      echo "${ap}" >> "${ipv6_filter_fwd_state}"
+    done
+  } >/dev/null 2>&1
+}
+
 # True when a previous disable left an interface with accept_ra=0, or
 # when tracked disable state still exists.
 ipv6_needs_restore() {
   [ -f "${ipv6_disabled_flag}" ] && return 0
   [ -s "${ipv6_disabled_ifaces}" ] && return 0
+  [ -s "${ipv6_filter_fwd_state}" ] && return 0
+  ${SYS_IP6TABLES} -w 100 -t filter -C OUTPUT -j IPV6_DISABLE 2>/dev/null && return 0
+  ${SYS_IP6TABLES} -w 100 -t filter -S IPV6_DISABLE_FWD >/dev/null 2>&1 && return 0
 
   local pattern=$(ipv6_iface_pattern)
   local interface_dir name
@@ -542,6 +612,7 @@ ipv6_needs_restore() {
     name="${interface_dir##*/}"
     [ "$name" = "all" ] || [ "$name" = "default" ] || [ "$name" = "lo" ] || [ "$name" = "self" ] && continue
     echo "$name" | grep -qE "${pattern}" || continue
+    ipv6_iface_excluded "$name" && continue
     [ "$(cat "${interface_dir}/accept_ra" 2>/dev/null)" = "0" ] && return 0
   done
   return 1
@@ -561,6 +632,7 @@ disable_ipv6() {
       [ "$name" = "all" ] || [ "$name" = "default" ] || [ "$name" = "lo" ] || [ "$name" = "self" ] && continue
 
       if echo "$name" | grep -qE "${pattern}"; then
+        ipv6_iface_excluded "$name" && continue
         local tracked=0
         [ -f "${ipv6_disabled_ifaces}" ] && grep -Fqx "$name" "${ipv6_disabled_ifaces}" 2>/dev/null && tracked=1
 
@@ -582,10 +654,12 @@ disable_ipv6() {
     done
     [ -s "${ipv6_disabled_ifaces}" ] || rm -f "${ipv6_disabled_ifaces}"
   } >/dev/null 2>&1
+  ipv6_filter_enable
   [ -n "${changed}" ] && log Warn "IPv6 状态: 已禁用 [${changed# }]."
 }
 
 restore_ipv6_ra() {
+  ipv6_filter_disable
   local restored=""
   local name before_disabled before_ra
   {
@@ -618,6 +692,7 @@ restore_ipv6_ra() {
       name="${interface_dir##*/}"
       [ "$name" = "all" ] || [ "$name" = "default" ] || [ "$name" = "lo" ] || [ "$name" = "self" ] && continue
       echo "$name" | grep -qE "${pattern}" || continue
+      ipv6_iface_excluded "$name" && continue
       before_ra=$(cat "${interface_dir}/accept_ra" 2>/dev/null)
       [ "$before_ra" = "0" ] || continue
       echo 0 > "${interface_dir}/disable_ipv6"
@@ -647,6 +722,7 @@ enable_ipv6() {
       [ "$name" = "all" ] || [ "$name" = "default" ] || [ "$name" = "lo" ] || [ "$name" = "self" ] && continue
 
       if echo "$name" | grep -qE "${pattern}"; then
+        ipv6_iface_excluded "$name" && continue
         ndc interface ipv6 "$name" disable
 
         echo 0 > "${interface_dir}/disable_ipv6"
@@ -851,6 +927,8 @@ destroy_all_rules() {
 }
 ipv6_disabled_flag="/dev/tmp/ipv6_disabled"
 ipv6_disabled_ifaces="/dev/tmp/ipv6_disabled_ifaces"
+ipv6_filter_fwd_state="/dev/tmp/ipv6_filter_fwd"
+if [ "${BOX_IPTABLES_LIB_ONLY:-0}" != "1" ]; then
 case "$1" in
   enable)
     pids=$(pgrep -f "$0 enable" | sort -n)
@@ -1067,3 +1145,4 @@ case "$1" in
     log Error "相关指令: $0 {enable|disable|renew|enable_ipv6|disable_ipv6|tun_forward_enable|tun_forward_disable}"
     ;;
 esac
+fi

@@ -11,6 +11,7 @@ scripts=$(realpath "$0")
 scripts_dir=$(dirname "$scripts")
 
 . "${scripts_dir}/box.config"
+BOX_IPTABLES_LIB_ONLY=1
 . "${scripts_dir}/box.iptables"
 
 export TZ=Asia/Shanghai
