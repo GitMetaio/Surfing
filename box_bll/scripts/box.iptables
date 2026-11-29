@@ -519,51 +519,128 @@ stop_tproxy() {
   } >/dev/null 2>&1
 }
 
+ipv6_iface_pattern() {
+  local pattern="^rmnet"
+  if [ -n "${ap_list[*]}" ]; then
+    for p in "${ap_list[@]}"; do
+      local clean_p=$(echo "$p" | tr -d '+')
+      pattern="${pattern}|^${clean_p}"
+    done
+  fi
+  echo "${pattern}"
+}
+
+# True when a previous disable left an interface with accept_ra=0, or
+# when tracked disable state still exists.
+ipv6_needs_restore() {
+  [ -f "${ipv6_disabled_flag}" ] && return 0
+  [ -s "${ipv6_disabled_ifaces}" ] && return 0
+
+  local pattern=$(ipv6_iface_pattern)
+  local interface_dir name
+  for interface_dir in /proc/sys/net/ipv6/conf/*; do
+    name="${interface_dir##*/}"
+    [ "$name" = "all" ] || [ "$name" = "default" ] || [ "$name" = "lo" ] || [ "$name" = "self" ] && continue
+    echo "$name" | grep -qE "${pattern}" || continue
+    [ "$(cat "${interface_dir}/accept_ra" 2>/dev/null)" = "0" ] && return 0
+  done
+  return 1
+}
+
 disable_ipv6() {
+  local changed=""
   {
-    echo 0 > /proc/sys/net/ipv6/conf/all/disable_ipv6
+    # Do not write all/disable_ipv6: it is a global switch that would
+    # re-enable unrelated interfaces as well.
     echo 0 > /proc/sys/net/ipv6/conf/default/disable_ipv6
 
-    local pattern="^rmnet"
-    if [ -n "${ap_list[*]}" ]; then
-      for p in "${ap_list[@]}"; do
-        local clean_p=$(echo "$p" | tr -d '+')
-        pattern="${pattern}|^${clean_p}"
-      done
-    fi
+    local pattern=$(ipv6_iface_pattern)
 
     for interface_dir in /proc/sys/net/ipv6/conf/*; do
       local name="${interface_dir##*/}"
       [ "$name" = "all" ] || [ "$name" = "default" ] || [ "$name" = "lo" ] || [ "$name" = "self" ] && continue
 
       if echo "$name" | grep -qE "${pattern}"; then
-        if ip -6 addr show "$name" 2>/dev/null | grep -q "scope global"; then
-            ndc interface ipv6 "$name" disable
-            echo 1 > "${interface_dir}/disable_ipv6"
-            echo 0 > "${interface_dir}/accept_ra"
-        else
-            echo 0 > "${interface_dir}/disable_ipv6"
-            echo 2 > "${interface_dir}/accept_ra"
+        local tracked=0
+        [ -f "${ipv6_disabled_ifaces}" ] && grep -Fqx "$name" "${ipv6_disabled_ifaces}" 2>/dev/null && tracked=1
+
+        # Only touch interfaces already tracked as disabled or holding a
+        # global address; otherwise a later call would re-enable an
+        # interface after its addresses have been flushed.
+        if [ "$tracked" -eq 0 ] && ! ip -6 addr show "$name" 2>/dev/null | grep -q "scope global"; then
+          continue
+        fi
+
+        ndc interface ipv6 "$name" disable
+        echo 1 > "${interface_dir}/disable_ipv6"
+        echo 0 > "${interface_dir}/accept_ra"
+        if [ "$tracked" -eq 0 ]; then
+          echo "$name" >> "${ipv6_disabled_ifaces}"
+          changed="${changed} ${name}"
         fi
       fi
     done
+    [ -s "${ipv6_disabled_ifaces}" ] || rm -f "${ipv6_disabled_ifaces}"
   } >/dev/null 2>&1
+  [ -n "${changed}" ] && log Warn "IPv6 状态: 已禁用 [${changed# }]."
+}
+
+restore_ipv6_ra() {
+  local restored=""
+  local name before_disabled before_ra
+  {
+    # Do not write all/disable_ipv6: restore only tracked interfaces so
+    # unrelated interfaces are not enabled globally.
+    echo 0 > /proc/sys/net/ipv6/conf/default/disable_ipv6
+    echo 2 > /proc/sys/net/ipv6/conf/all/accept_ra
+    echo 2 > /proc/sys/net/ipv6/conf/default/accept_ra
+
+    if [ -s "${ipv6_disabled_ifaces}" ]; then
+      while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        [ -d "/proc/sys/net/ipv6/conf/${name}" ] || continue
+        before_disabled=$(cat "/proc/sys/net/ipv6/conf/${name}/disable_ipv6" 2>/dev/null)
+        before_ra=$(cat "/proc/sys/net/ipv6/conf/${name}/accept_ra" 2>/dev/null)
+        echo 0 > "/proc/sys/net/ipv6/conf/${name}/disable_ipv6"
+        echo 2 > "/proc/sys/net/ipv6/conf/${name}/accept_ra"
+        echo 2 > "/proc/sys/net/ipv6/conf/${name}/router_solicitations"
+        if [ "$before_disabled" = "1" ] || [ "$before_ra" = "0" ]; then
+          restored="${restored} ${name}"
+        fi
+      done < "${ipv6_disabled_ifaces}"
+    fi
+
+    # Legacy fallback when no interface list exists: only fix module-related
+    # interfaces with accept_ra=0, leaving system-set disable_ipv6=1 (e.g.
+    # Wi-Fi off) untouched.
+    local pattern=$(ipv6_iface_pattern)
+    for interface_dir in /proc/sys/net/ipv6/conf/*; do
+      name="${interface_dir##*/}"
+      [ "$name" = "all" ] || [ "$name" = "default" ] || [ "$name" = "lo" ] || [ "$name" = "self" ] && continue
+      echo "$name" | grep -qE "${pattern}" || continue
+      before_ra=$(cat "${interface_dir}/accept_ra" 2>/dev/null)
+      [ "$before_ra" = "0" ] || continue
+      echo 0 > "${interface_dir}/disable_ipv6"
+      echo 2 > "${interface_dir}/accept_ra"
+      echo 2 > "${interface_dir}/router_solicitations"
+      restored="${restored} ${name}"
+    done
+
+    rm -f "${ipv6_disabled_ifaces}" "${ipv6_disabled_flag}"
+    ip -6 route flush cache
+  } >/dev/null 2>&1
+  [ -n "${restored}" ] && log Info "IPv6 状态: 已恢复 [${restored# }]."
 }
 
 enable_ipv6() {
+  restore_ipv6_ra
   {
     echo 0 > /proc/sys/net/ipv6/conf/all/disable_ipv6
     echo 0 > /proc/sys/net/ipv6/conf/default/disable_ipv6
     echo 2 > /proc/sys/net/ipv6/conf/all/accept_ra
     echo 2 > /proc/sys/net/ipv6/conf/default/accept_ra
 
-    local pattern="^rmnet"
-    if [ -n "${ap_list[*]}" ]; then
-      for p in "${ap_list[@]}"; do
-        local clean_p=$(echo "$p" | tr -d '+')
-        pattern="${pattern}|^${clean_p}"
-      done
-    fi
+    local pattern=$(ipv6_iface_pattern)
 
     for interface_dir in /proc/sys/net/ipv6/conf/*; do
       local name="${interface_dir##*/}"
@@ -583,6 +660,7 @@ enable_ipv6() {
     done
     ip -6 route flush cache
   } >/dev/null 2>&1
+  rm -f "${ipv6_disabled_ifaces}"
 }
 
 wait_tun_device() {
@@ -772,6 +850,7 @@ destroy_all_rules() {
   } >/dev/null 2>&1
 }
 ipv6_disabled_flag="/dev/tmp/ipv6_disabled"
+ipv6_disabled_ifaces="/dev/tmp/ipv6_disabled_ifaces"
 case "$1" in
   enable)
     pids=$(pgrep -f "$0 enable" | sort -n)
@@ -788,8 +867,11 @@ case "$1" in
     sleep 1
 
     if [ "${ipv6}" = "enable" ] ; then
-        log Info "IPv6 协议栈: [正在使用]."
+        if ipv6_needs_restore; then
+            restore_ipv6_ra
+        fi
         rm -f "${ipv6_disabled_flag}"
+        log Info "IPv6 协议栈: [正在使用]."
     else
         disable_ipv6
         echo 1 > "${ipv6_disabled_flag}"
@@ -873,7 +955,7 @@ case "$1" in
     destroy_all_rules
     sleep 1
 
-    if [ -f "${ipv6_disabled_flag}" ]; then
+    if ipv6_needs_restore; then
       enable_ipv6
       rm -f "${ipv6_disabled_flag}"
       log Info "IPv6 协议栈: [已恢复]."
@@ -889,11 +971,16 @@ case "$1" in
     destroy_all_rules
     log Info "环境复位: 旧规则已清理，等待状态重置."
 
-    if [ -f "${ipv6_disabled_flag}" ]; then
-      disable_ipv6
-      log Warn "IPv6 协议栈: [已重新禁用]."
-    else
+    if [ "${ipv6}" = "enable" ]; then
+      if ipv6_needs_restore; then
+        restore_ipv6_ra
+      fi
+      rm -f "${ipv6_disabled_flag}"
       log Info "IPv6 协议栈: [正在使用]."
+    else
+      disable_ipv6
+      echo 1 > "${ipv6_disabled_flag}"
+      log Warn "IPv6 协议栈: [已重新禁用]."
     fi
 
     sleep 3
@@ -957,11 +1044,13 @@ case "$1" in
 
   enable_ipv6)
     enable_ipv6
+    rm -f "${ipv6_disabled_flag}"
     log Info "IPv6 协议栈已手动挂载."
     ;;
 
   disable_ipv6)
     disable_ipv6
+    echo 1 > "${ipv6_disabled_flag}"
     log Warn "IPv6 协议栈已手动卸载."
     ;;
 

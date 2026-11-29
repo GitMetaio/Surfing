@@ -93,8 +93,12 @@ rules_add() {
     rules_add;
     sleep 1;
     bin_pid=$(pidof "${bin_name}")
-    if [ -n "${bin_pid}" ] && [ "$ipv6" = "disable" ]; then
-        disable_ipv6;
+    if [ -n "${bin_pid}" ]; then
+        if [ "$ipv6" = "disable" ]; then
+            disable_ipv6;
+        elif ipv6_needs_restore; then
+            restore_ipv6_ra;
+        fi
     fi
 }
 
