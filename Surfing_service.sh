@@ -10,6 +10,10 @@ BASE_MODULES_DIR="/data/adb/modules"
 SURFING_DIR="${BASE_MODULES_DIR}/Surfing"
 SCRIPTS_DIR="/data/adb/box_bll/scripts"
 
+# Runtime state must live on tmpfs so a full reboot clears it.
+[ -f "${SCRIPTS_DIR}/box.config" ] && . "${SCRIPTS_DIR}/box.config"
+state_dir="${state_dir:-/dev/.surfing}"
+
 (
 until [ "$(getprop sys.boot_completed)" = "1" ]; do
   sleep 3
@@ -21,7 +25,9 @@ HOSTS_PATH="/data/adb/box_bll/clash/etc"
 HOSTS_FILE="${HOSTS_PATH}/hosts"
 SYSTEM_HOSTS="/system/etc/hosts"
 
-mkdir -p "$HOSTS_PATH" "/dev/tmp"
+mkdir -p "$HOSTS_PATH" "$state_dir"
+chmod 700 "$state_dir" 2>/dev/null
+[ -w "$state_dir" ] || echo "状态目录不可写: $state_dir" >&2
 
 if [ -f "$HOSTS_FILE" ]; then
     mount -o bind "$HOSTS_FILE" "$SYSTEM_HOSTS" 2>/dev/null

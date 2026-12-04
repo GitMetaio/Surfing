@@ -925,9 +925,14 @@ destroy_all_rules() {
     echo 1 > /proc/sys/net/netfilter/nf_conntrack_flush
   } >/dev/null 2>&1
 }
-ipv6_disabled_flag="/dev/tmp/ipv6_disabled"
-ipv6_disabled_ifaces="/dev/tmp/ipv6_disabled_ifaces"
-ipv6_filter_fwd_state="/dev/tmp/ipv6_filter_fwd"
+state_dir="${state_dir:-/dev/.surfing}"
+mkdir -p "${state_dir}" 2>/dev/null
+chmod 700 "${state_dir}" 2>/dev/null
+[ -w "${state_dir}" ] || log Warn "状态目录不可写: ${state_dir}"
+
+ipv6_disabled_flag="${state_dir}/ipv6_disabled"
+ipv6_disabled_ifaces="${state_dir}/ipv6_disabled_ifaces"
+ipv6_filter_fwd_state="${state_dir}/ipv6_filter_fwd"
 if [ "${BOX_IPTABLES_LIB_ONLY:-0}" != "1" ]; then
 case "$1" in
   enable)

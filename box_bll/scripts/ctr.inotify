@@ -5,20 +5,29 @@ SYS_IP="/system/bin/ip"
 SYS_IPTABLES="/system/bin/iptables"
 SYS_IP6TABLES="/system/bin/ip6tables"
 
-variab_dir="/dev/tmp/"
-module_dir="/data/adb/modules/Surfing"
-disable_file="${module_dir}/disable"
-base_dir="/data/adb/box_bll"
-log_file="${base_dir}/run/net_debug.log"
-last_check_file="${variab_dir}/last_check_time"
-last_wifi_state_file="${variab_dir}/last_wifi_state"
-target_chains="BOX_LOCAL BOX_EXTERNAL CLASH_DNS_LOCAL CLASH_DNS_EXTERNAL"
-
 scripts=$(realpath "$0")
 scripts_dir=$(dirname "${scripts}")
 
 events=$1
 [ "$events" != "w" ] && return
+
+. "${scripts_dir}/box.config"
+
+state_dir="${state_dir:-/dev/.surfing}"
+module_dir="/data/adb/modules/Surfing"
+disable_file="${module_dir}/disable"
+base_dir="/data/adb/box_bll"
+run_path="${run_path:-${base_dir}/run}"
+log_file="${base_dir}/run/net_debug.log"
+variab_dir="${state_dir}"
+last_check_file="${variab_dir}/last_check_time"
+last_wifi_state_file="${variab_dir}/last_wifi_state"
+target_chains="BOX_LOCAL BOX_EXTERNAL CLASH_DNS_LOCAL CLASH_DNS_EXTERNAL"
+
+mkdir -p "${state_dir}" "${run_path}" 2>/dev/null
+chmod 700 "${state_dir}" 2>/dev/null
+[ -w "${state_dir}" ] || echo "状态目录不可写: ${state_dir}" >> "${run_path}/run_error.log" 2>/dev/null
+
 if [ "$events" = "w" ]; then
     current_time=$(date +%s)
     last_time=$(cat "$last_check_file" 2>/dev/null)
@@ -28,8 +37,6 @@ if [ "$events" = "w" ]; then
     fi
     echo "$current_time" > "$last_check_file"
 fi
-
-. "${scripts_dir}/box.config"
 
 [ "$enable_network_service_control" != "true" ] && exit 0
 

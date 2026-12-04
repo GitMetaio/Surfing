@@ -23,6 +23,11 @@ log() {
     printf "%s [%s]: %s\n" "${now}" "${level}" "${msg}" >> "${RUN_LOG}"
 }
 
+state_dir="${state_dir:-/dev/.surfing}"
+mkdir -p "${state_dir}" 2>/dev/null
+chmod 700 "${state_dir}" 2>/dev/null
+[ -w "${state_dir}" ] || log Warn "状态目录不可写: ${state_dir}"
+
 SERVICE_PATH="${SCRIPTS_DIR}/box.service"
 TPROXY_PATH="${SCRIPTS_DIR}/box.iptables"
 INOTIFY_SCRIPT="/data/adb/box_bll/scripts/box.inotify"
@@ -41,7 +46,7 @@ service_control() {
             log Warn "正在停止 Surfing for Box 服务."
             "${SERVICE_PATH}" stop >> "${RUN_LOG}" 2>> "${ERR_LOG}"
             "${TPROXY_PATH}" disable >> "${RUN_LOG}" 2>> "${ERR_LOG}"
-            rm -f "/dev/tmp/wifi_bypassed"
+            rm -f "${state_dir}/wifi_bypassed"
         fi
     fi
 }
@@ -51,7 +56,7 @@ handle_hosts_event() {
     if [ "$MONITOR_FILE" = "hosts" ]; then
         case "$EVENT" in
             m|c|n)
-                local lock_file="/dev/tmp/hosts_inotify.lock"
+                local lock_file="${state_dir}/hosts_inotify.lock"
                 local current_time=$(date +%s)
                 if [ -f "$lock_file" ]; then
                     read last_time < "$lock_file"

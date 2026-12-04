@@ -29,10 +29,15 @@ log() {
 
 CLASH_CONFIG="/data/adb/box_bll/clash/config.yaml"
 
-TMP_DIR="/dev/tmp"
-LINKCLEAR_LOCK="${TMP_DIR}/linkclear.lock"
-BOOT_STABLE_FLAG="${TMP_DIR}/boot_stable.flag"
-RULES_LOCK="${TMP_DIR}/rules_add.lock"
+state_dir="${state_dir:-/dev/.surfing}"
+mkdir -p "${state_dir}" 2>/dev/null
+chmod 700 "${state_dir}" 2>/dev/null
+[ -w "${state_dir}" ] || log Warn "状态目录不可写: ${state_dir}"
+
+STATE_DIR="${state_dir}"
+LINKCLEAR_LOCK="${STATE_DIR}/linkclear.lock"
+BOOT_STABLE_FLAG="${STATE_DIR}/boot_stable.flag"
+RULES_LOCK="${STATE_DIR}/rules_add.lock"
 
 uptime_sec=$(awk '{print int($1)}' /proc/uptime)
 
