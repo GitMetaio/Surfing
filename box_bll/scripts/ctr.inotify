@@ -1,47 +1,54 @@
 #!/system/bin/sh
-export PATH="/data/adb/box_bll/bin:$PATH"
 
-SYS_IP="/system/bin/ip"
-SYS_IPTABLES="/system/bin/iptables"
-SYS_IP6TABLES="/system/bin/ip6tables"
+if [ "${SURFING_CTR_SHELL:-}" != "mksh" ]; then
+    export SURFING_CTR_SHELL=mksh
+    exec /system/bin/sh "$0" "$@"
+fi
+
+export PATH="/data/adb/box_bll/bin:$PATH"
 
 scripts=$(realpath "$0")
 scripts_dir=$(dirname "${scripts}")
 
 events=$1
+force=${2:-}
 [ "$events" != "w" ] && return
 
 . "${scripts_dir}/box.config"
+
+export TZ=Asia/Shanghai
 
 state_dir="${state_dir:-/dev/.surfing}"
 module_dir="/data/adb/modules/Surfing"
 disable_file="${module_dir}/disable"
 base_dir="/data/adb/box_bll"
 run_path="${run_path:-${base_dir}/run}"
-log_file="${base_dir}/run/net_debug.log"
+RUN_LOG="${run_path}/run.log"
+ERR_LOG="${run_path}/run_error.log"
+BOX_IPTABLES="${scripts_dir}/box.iptables"
+from_iptables="${BOX_IPTABLES_ACTIVE:-0}"
 variab_dir="${state_dir}"
 last_check_file="${variab_dir}/last_check_time"
 last_wifi_state_file="${variab_dir}/last_wifi_state"
-target_chains="BOX_LOCAL BOX_EXTERNAL CLASH_DNS_LOCAL CLASH_DNS_EXTERNAL"
 
 mkdir -p "${state_dir}" "${run_path}" 2>/dev/null
 chmod 700 "${state_dir}" 2>/dev/null
-[ -w "${state_dir}" ] || echo "状态目录不可写: ${state_dir}" >> "${run_path}/run_error.log" 2>/dev/null
+[ -w "${state_dir}" ] || echo "状态目录不可写: ${state_dir}" >> "${ERR_LOG}" 2>/dev/null
+
+. "${scripts_dir}/service.lock"
 
 if [ "$events" = "w" ]; then
     current_time=$(date +%s)
     last_time=$(cat "$last_check_file" 2>/dev/null)
     last_time=${last_time:-0}
-    if [ $((current_time - last_time)) -lt 2 ]; then
+    if [ "$force" != "force" ] && [ $((current_time - last_time)) -lt 2 ]; then
         exit 0
     fi
     echo "$current_time" > "$last_check_file"
 fi
 
-[ "$enable_network_service_control" != "true" ] && exit 0
-
 get_current_bssid() {
-    local BSSID=$(dumpsys wifi | awk '
+    local BSSID=$(dumpsys wifi 2>/dev/null | awk '
         /mWifiInfo/ {
             if (match($0, /BSSID: [0-9a-fA-F:]{17}/)) {
                 s = substr($0, RSTART+7, 17)
@@ -127,14 +134,34 @@ is_allowed_ssid() {
 }
 
 log_msg() {
-    [ "$netfilt_logs" != "true" ] && return
-    [ ! -f "$log_file" ] && touch "$log_file"
+    local msg="$1"
+    local level="Info"
 
-    if [ -z "$1" ]; then
-        echo "" >> "$log_file"
-    else
-        echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "$log_file"
-    fi
+    case "$msg" in
+        "[DEBUG] "*)
+            [ "$netfilt_logs" = "true" ] || return 0
+            level="Debug"
+            msg=${msg#"[DEBUG] "}
+            ;;
+        "[INFO] "*)
+            msg=${msg#"[INFO] "}
+            ;;
+        "[WARN] "*)
+            level="Warn"
+            msg=${msg#"[WARN] "}
+            ;;
+        "[ERROR] "*)
+            level="Error"
+            msg=${msg#"[ERROR] "}
+            ;;
+        "")
+            [ "$netfilt_logs" = "true" ] || return 0
+            printf "\n" >> "${RUN_LOG}"
+            return 0
+            ;;
+    esac
+
+    printf "%s [%s]: NetFilter: %s\n" "$(date +"[%Y-%m-%d %H:%M:%S %Z]")" "${level}" "${msg}" >> "${RUN_LOG}"
 }
 
 log_current_config() {
@@ -160,20 +187,6 @@ log_current_config() {
     fi
 }
 
-clean_old_logs() {
-    local retention_sec=$((24 * 60 * 60))
-    local cutoff_date=$(date -d "@$(($(date +%s) - retention_sec))" "+%Y%m%d%H%M%S")
-
-    if [ -f "$log_file" ]; then
-        awk -v cutoff="$cutoff_date" '
-        {
-            t = $1 $2; gsub(/[- :]/, "", t)
-            if (t >= cutoff) print $0
-        }' "$log_file" > "${log_file}.tmp" && mv "${log_file}.tmp" "$log_file"
-    fi
-}
-clean_old_logs
-
 bssid=$(get_current_bssid)
 ssid=$(get_current_ssid)
 current_ip=$(get_current_ip)
@@ -192,64 +205,133 @@ fi
 date +%s > "$last_check_file"
 
 bypass_rules_present() {
-    local cmd table chain found=0
-    for cmd in "${SYS_IPTABLES} -w 100" "${SYS_IP6TABLES} -w 100"; do
-        for chain in $target_chains; do
-            for table in mangle nat; do
-                $cmd -t $table -L "$chain" -n >/dev/null 2>&1 || continue
-                found=1
-                $cmd -t $table -C "$chain" -j NET_BYPASS >/dev/null 2>&1 || return 1
-            done
-        done
-    done
-    [ "$found" = "1" ]
+    "${BOX_IPTABLES}" bypass-present >/dev/null 2>&1
 }
 
 bypass_stop_service() {
-    "${scripts_dir}/box.service" stop >> "$log_file" 2>&1
-    "${scripts_dir}/box.iptables" disable >> "$log_file" 2>&1
-    touch "${variab_dir}/wifi_bypassed"
+    [ "$from_iptables" = "1" ] && {
+        log_msg "[DEBUG] Rules just applied; skip service stop."
+        return 0
+    }
+    if [ -f "${variab_dir}/wifi_bypassed" ] && [ -z "$(pidof "${bin_name}")" ]; then
+        return 0
+    fi
+    log_msg "[DEBUG] Bypass activated: Stopping proxy service..."
+    service_lock 20 || {
+        log_msg "[ERROR] Service lock timeout; bypass stop skipped."
+        return 1
+    }
+    "${scripts_dir}/box.service" stop >> "${RUN_LOG}" 2>> "${ERR_LOG}"
+    if [ -n "$(pidof "${bin_name}")" ]; then
+        log_msg "[ERROR] Proxy service still running after stop."
+        service_unlock
+        return 1
+    fi
+    if "${BOX_IPTABLES}" disable >> "${RUN_LOG}" 2>> "${ERR_LOG}"; then
+        touch "${variab_dir}/wifi_bypassed"
+        service_unlock
+        return 0
+    fi
+    service_unlock
+    log_msg "[ERROR] Failed to disable proxy rules; bypass stop incomplete."
+    return 1
 }
 
 bypass_resume_service() {
-    rm -f "${variab_dir}/wifi_bypassed"
     if [ -f "$disable_file" ] || [ -f "${box_path}/manual" ]; then
+        rm -f "${variab_dir}/wifi_bypassed"
         log_msg "[INFO] Module disabled by user (or manual mode); skip auto start."
         return 0
     fi
-    "${scripts_dir}/box.service" start >> "$log_file" 2>&1
-    "${scripts_dir}/box.iptables" enable >> "$log_file" 2>&1
+    if [ "$from_iptables" = "1" ]; then
+        rm -f "${variab_dir}/wifi_bypassed"
+        log_msg "[DEBUG] Rules were just applied by box.iptables; skip recursive enable."
+        return 0
+    fi
+    service_lock 20 || {
+        log_msg "[ERROR] Service lock timeout; bypass resume skipped."
+        return 1
+    }
+    rm -f "${state_dir}/iptables_disabled"
+    "${scripts_dir}/box.service" start >> "${RUN_LOG}" 2>> "${ERR_LOG}"
+    if [ -z "$(pidof "${bin_name}")" ]; then
+        log_msg "[ERROR] Proxy service failed to start."
+        service_unlock
+        return 1
+    fi
+    if "${BOX_IPTABLES}" check >/dev/null 2>&1; then
+        rm -f "${variab_dir}/wifi_bypassed"
+        log_msg "[DEBUG] Proxy rules already healthy; skip rebuild."
+        service_unlock
+        return 0
+    fi
+    "${BOX_IPTABLES}" enable >> "${RUN_LOG}" 2>> "${ERR_LOG}"
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+        rm -f "${variab_dir}/wifi_bypassed"
+        log_msg "[INFO] Proxy rules resumed."
+        service_unlock
+        return 0
+    fi
+    service_unlock
+    if [ "$rc" -eq 75 ]; then
+        log_msg "[ERROR] Rule build busy; retry later."
+    else
+        log_msg "[ERROR] Proxy rules failed to resume."
+    fi
+    return 1
+}
+
+restore_proxy_after_control_disabled() {
+    local marker="${variab_dir}/wifi_bypassed"
+    local has_rules=0
+    bypass_rules_present && has_rules=1
+
+    if [ ! -f "$marker" ] && [ "$has_rules" -eq 0 ]; then
+        return 0
+    fi
+
+    log_msg "[INFO] Network control disabled, restoring proxy state..."
+
+    if [ "$has_rules" -eq 1 ]; then
+        if ! "${BOX_IPTABLES}" bypass-disable >> "${RUN_LOG}" 2>> "${ERR_LOG}"; then
+            log_msg "[ERROR] Failed to clear bypass rules; retry on next event."
+            return 1
+        fi
+    fi
+
+    if [ "$bypass_via_iptables" = "true" ]; then
+        rm -f "$marker"
+        return 0
+    fi
+
+    if [ -n "$(pidof "${bin_name}")" ]; then
+        bypass_resume_service
+        return $?
+    fi
+
+    if [ -f "$disable_file" ] || [ -f "${box_path}/manual" ] \
+        || [ "$(settings get global surfing 2>/dev/null)" = "0" ]; then
+        rm -f "$marker"
+        log_msg "[INFO] Service intentionally stopped; skip auto start."
+        return 0
+    fi
+
+    bypass_resume_service
 }
 
 apply_wifi_bypass() {
     local state="$1"
 
-    clean_legacy_rules() {
-        log_msg "[DEBUG] Cleaning up bypass rules..."
-        for cmd in "${SYS_IPTABLES} -w 100" "${SYS_IP6TABLES} -w 100"; do
-            for chain in $target_chains; do
-                for table in mangle nat; do
-                    while $cmd -t $table -D "$chain" -j NET_BYPASS 2>/dev/null; do :; done
-                done
-            done
-            for table in mangle nat filter; do
-                [ "$table" = "filter" ] && t_arg="" || t_arg="-t $table"
-                $cmd $t_arg -F NET_BYPASS 2>/dev/null
-                $cmd $t_arg -X NET_BYPASS 2>/dev/null
-            done
-        done
-    }
-
     if [ "$bypass_via_iptables" != "true" ]; then
         if [ "$state" = "enable" ]; then
-            log_msg "[DEBUG] Bypass activated: Stopping proxy service..."
             bypass_stop_service
-        else
-            log_msg "[DEBUG] Bypass deactivated: Resuming proxy service..."
-            clean_legacy_rules
-            bypass_resume_service
+            return $?
         fi
-        return 0
+        log_msg "[DEBUG] Bypass deactivated: Resuming proxy service..."
+        "${BOX_IPTABLES}" bypass-disable >> "${RUN_LOG}" 2>> "${ERR_LOG}"
+        bypass_resume_service
+        return $?
     fi
 
     if [ "$state" = "enable" ]; then
@@ -258,30 +340,32 @@ apply_wifi_bypass() {
         fi
         [ -f "${variab_dir}/wifi_bypassed" ] && log_msg "[WARN] Bypass marker present but rules missing; re-injecting."
         log_msg "[DEBUG] Bypass activated: Injecting Iptables rules..."
-        for cmd in "${SYS_IPTABLES} -w 100" "${SYS_IP6TABLES} -w 100"; do
-            for table in mangle nat filter; do
-                [ "$table" = "filter" ] && t_arg="" || t_arg="-t $table"
-                $cmd $t_arg -N NET_BYPASS 2>/dev/null
-                $cmd $t_arg -F NET_BYPASS 2>/dev/null
-                $cmd $t_arg -A NET_BYPASS -j ACCEPT 2>/dev/null
-            done
-            for chain in $target_chains; do
-                for table in mangle nat; do
-                    if $cmd -t $table -L "$chain" -n >/dev/null 2>&1; then
-                        while $cmd -t $table -D "$chain" -j NET_BYPASS 2>/dev/null; do :; done
-                        $cmd -t $table -I "$chain" 1 -j NET_BYPASS 2>/dev/null
-                    fi
-                done
-            done
-        done
-        touch "${variab_dir}/wifi_bypassed"
-        log_msg "[INFO] Iptables bypass rules injected SUCCESS."
-    elif [ "$state" = "disable" ]; then
-        clean_legacy_rules
-        rm -f "${variab_dir}/wifi_bypassed"
-        log_msg "[INFO] Iptables bypass rules cleaned SUCCESS."
+        if "${BOX_IPTABLES}" bypass-enable >> "${RUN_LOG}" 2>> "${ERR_LOG}"; then
+            touch "${variab_dir}/wifi_bypassed"
+            log_msg "[INFO] Iptables bypass rules injected SUCCESS."
+            return 0
+        fi
+        log_msg "[ERROR] Iptables bypass rules injection failed."
+        return 1
     fi
-    return 0
+
+    if [ "$state" = "disable" ]; then
+        if "${BOX_IPTABLES}" bypass-disable >> "${RUN_LOG}" 2>> "${ERR_LOG}"; then
+            rm -f "${variab_dir}/wifi_bypassed"
+            log_msg "[INFO] Iptables bypass rules cleaned SUCCESS."
+            return 0
+        fi
+        log_msg "[ERROR] Iptables bypass rules cleanup failed."
+        return 1
+    fi
+    return 1
+}
+
+maybe_repair_rules() {
+    [ "$from_iptables" = "1" ] && return 0
+    [ "$(cat "${state_dir}/iptables.phase" 2>/dev/null)" = "ready" ] || return 0
+    "${BOX_IPTABLES}" check >/dev/null 2>&1 && return 0
+    "${BOX_IPTABLES}" repair >> "${RUN_LOG}" 2>> "${ERR_LOG}" &
 }
 
 check_module_service() {
@@ -296,6 +380,7 @@ check_module_service() {
     else
         current_state="proxying"
     fi
+    desired_state="proxying"
 
     eval $(awk '/mac:/ {sub(/^mac:/,""); m=$0} /ip:/ {sub(/^ip:/,""); i=$0} END {printf "last_mac=\"%s\";last_ip=\"%s\"", m, i}' "$last_wifi_state_file" 2>/dev/null)
 
@@ -327,57 +412,34 @@ check_module_service() {
             enable_mac_filter="false"
         fi
 
+        desired_state="proxying"
         if [ "$enable_wifi_proxy" = "false" ]; then
-            if [ "$current_state" != "bypassed" ] || [ "$force_refresh" = "true" ]; then
-                apply_wifi_bypass "enable"
-            fi
+            desired_state="bypassed"
         elif [ "$enable_ssid_filter" = "true" ]; then
             if [ "$use_wifi_list_mode" = "blacklist" ]; then
-                if is_allowed_ssid "$ssid" "$blacklist_wifi_ssids"; then
-                    if [ "$current_state" != "bypassed" ] || [ "$force_refresh" = "true" ]; then
-                        apply_wifi_bypass "enable"
-                    fi
-                else
-                    if [ "$current_state" != "proxying" ] || [ "$force_refresh" = "true" ]; then
-                        apply_wifi_bypass "disable"
-                    fi
-                fi
+                is_allowed_ssid "$ssid" "$blacklist_wifi_ssids" && desired_state="bypassed"
             elif [ "$use_wifi_list_mode" = "whitelist" ]; then
-                if is_allowed_ssid "$ssid" "$whitelist_wifi_ssids"; then
-                    if [ "$current_state" != "proxying" ] || [ "$force_refresh" = "true" ]; then
-                        apply_wifi_bypass "disable"
-                    fi
-                else
-                    if [ "$current_state" != "bypassed" ] || [ "$force_refresh" = "true" ]; then
-                        apply_wifi_bypass "enable"
-                    fi
-                fi
+                is_allowed_ssid "$ssid" "$whitelist_wifi_ssids" || desired_state="bypassed"
             fi
         elif [ "$enable_mac_filter" = "true" ]; then
             if [ "$use_wifi_list_mode" = "blacklist" ]; then
-                if is_allowed_mac "$bssid" "$blacklist_wifi_macs"; then
-                    if [ "$current_state" != "bypassed" ] || [ "$force_refresh" = "true" ]; then
-                        apply_wifi_bypass "enable"
-                    fi
-                else
-                    if [ "$current_state" != "proxying" ] || [ "$force_refresh" = "true" ]; then
-                        apply_wifi_bypass "disable"
-                    fi
-                fi
+                is_allowed_mac "$bssid" "$blacklist_wifi_macs" && desired_state="bypassed"
             elif [ "$use_wifi_list_mode" = "whitelist" ]; then
-                if is_allowed_mac "$bssid" "$whitelist_wifi_macs"; then
-                    if [ "$current_state" != "proxying" ] || [ "$force_refresh" = "true" ]; then
-                        apply_wifi_bypass "disable"
-                    fi
-                else
-                    if [ "$current_state" != "bypassed" ] || [ "$force_refresh" = "true" ]; then
-                        apply_wifi_bypass "enable"
-                    fi
-                fi
+                is_allowed_mac "$bssid" "$whitelist_wifi_macs" || desired_state="bypassed"
             fi
-        else
-            if [ "$current_state" != "proxying" ] || [ "$force_refresh" = "true" ]; then
+        fi
+
+        if [ "$desired_state" != "$current_state" ]; then
+            if [ "$desired_state" = "bypassed" ]; then
+                apply_wifi_bypass "enable"
+            else
                 apply_wifi_bypass "disable"
+            fi
+        elif [ "$force_refresh" = "true" ]; then
+            if [ "$desired_state" = "bypassed" ]; then
+                apply_wifi_bypass "enable"
+            else
+                maybe_repair_rules
             fi
         fi
     elif [ "$wifi_status" = "not_wifi" ]; then
@@ -389,17 +451,30 @@ check_module_service() {
         else
             force_refresh="false"
         fi
+
         if [ "$enable_cellular_proxy" = "true" ]; then
-            if [ "$current_state" = "bypassed" ] || [ "$force_refresh" = "true" ]; then
+            desired_state="proxying"
+            if [ "$current_state" != "proxying" ]; then
                 log_msg "[INFO] Strategy: Resuming proxy service for Cellular network."
                 apply_wifi_bypass "disable"
+            elif [ "$force_refresh" = "true" ]; then
+                maybe_repair_rules
             fi
         else
-            if [ "$current_state" != "bypassed" ] || [ "$force_refresh" = "true" ]; then
+            desired_state="bypassed"
+            if [ "$current_state" != "bypassed" ]; then
                 log_msg "[INFO] Strategy: Bypassing proxy service for Cellular network."
+                apply_wifi_bypass "enable"
+            elif [ "$force_refresh" = "true" ]; then
                 apply_wifi_bypass "enable"
             fi
         fi
     fi
 }
+
+if [ "$enable_network_service_control" != "true" ]; then
+    restore_proxy_after_control_disabled
+    exit $?
+fi
+
 check_module_service

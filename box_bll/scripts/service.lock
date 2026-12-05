@@ -1,0 +1,33 @@
+#!/system/bin/sh
+
+service_lock() {
+    local timeout="${1:-30}" waited=0 lockdir="${state_dir}/service.lock.d" owner=""
+    while ! mkdir "${lockdir}" 2>/dev/null; do
+        if [ -f "${lockdir}/pid" ]; then
+            owner=$(cat "${lockdir}/pid" 2>/dev/null)
+            if [ -z "${owner}" ] || [ ! -d "/proc/${owner}" ] || \
+               ! tr '\0' ' ' < "/proc/${owner}/cmdline" 2>/dev/null | grep -qE 'box.inotify|ctr.inotify'; then
+                rm -rf "${lockdir}" 2>/dev/null
+                continue
+            fi
+        elif [ "${waited}" -ge 2 ]; then
+            rm -rf "${lockdir}" 2>/dev/null
+            continue
+        fi
+        if [ "${timeout}" -le 0 ] || [ "${waited}" -ge "${timeout}" ]; then
+            return 1
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    echo $$ > "${lockdir}/pid" 2>/dev/null
+    service_lock_owner=$$
+    return 0
+}
+
+service_unlock() {
+    if [ "${service_lock_owner:-}" = "$$" ]; then
+        rm -rf "${state_dir}/service.lock.d" 2>/dev/null
+    fi
+    service_lock_owner=""
+}
