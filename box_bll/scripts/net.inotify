@@ -1,18 +1,12 @@
 #!/system/bin/sh
 export PATH="/data/adb/box_bll/bin:$PATH"
 
-SYS_IP="/system/bin/ip"
-SYS_IPTABLES="/system/bin/iptables"
-SYS_IP6TABLES="/system/bin/ip6tables"
-
 events=$1
 
 scripts=$(realpath "$0")
-scripts_dir=$(dirname "$scripts")
+scripts_dir=$(dirname "${scripts}")
 
 . "${scripts_dir}/box.config"
-BOX_IPTABLES_LIB_ONLY=1
-. "${scripts_dir}/box.iptables"
 
 export TZ=Asia/Shanghai
 RUN_LOG="${run_path}/run.log"
@@ -28,6 +22,8 @@ log() {
 }
 
 CLASH_CONFIG="/data/adb/box_bll/clash/config.yaml"
+BOX_IPTABLES="${scripts_dir}/box.iptables"
+module_dir="/data/adb/modules/Surfing"
 
 state_dir="${state_dir:-/dev/.surfing}"
 mkdir -p "${state_dir}" 2>/dev/null
@@ -69,43 +65,26 @@ rules_add() {
     fi
     echo "$now_ts" > "$RULES_LOCK"
 
-    ${SYS_IP} -4 a | awk '/inet/ {print $2}' | grep -vE "^127.0.0.1" | while read -r local_ipv4; do
-        local added=false
-        for table in mangle nat; do
-            if ! ${SYS_IPTABLES} -w 100 -t $table -C LOCAL_IP_V4 -d "$local_ipv4" -j ACCEPT 2>/dev/null; then
-                ${SYS_IPTABLES} -w 100 -t $table -A LOCAL_IP_V4 -d "$local_ipv4" -j ACCEPT 2>/dev/null && added=true
-            fi
-        done
-        if [ "$added" = true ]; then
-            log Info "已动态更新防回环地址 IPv4: $local_ipv4"
-        fi
-    done
-    ${SYS_IP} -6 a | awk '/inet6/ {print $2}' | grep -vE "^fe80|^::1" | while read -r local_ipv6; do
-        local added6=false
-        if ! ${SYS_IP6TABLES} -w 100 -t mangle -C LOCAL_IP_V6 -d "$local_ipv6" -p udp ! --dport 53 -j ACCEPT 2>/dev/null; then
-            ${SYS_IP6TABLES} -w 100 -t mangle -A LOCAL_IP_V6 -d "$local_ipv6" -p udp ! --dport 53 -j ACCEPT 2>/dev/null && added6=true
-        fi
-        if ! ${SYS_IP6TABLES} -w 100 -t mangle -C LOCAL_IP_V6 -d "$local_ipv6" ! -p udp -j ACCEPT 2>/dev/null; then
-            ${SYS_IP6TABLES} -w 100 -t mangle -A LOCAL_IP_V6 -d "$local_ipv6" ! -p udp -j ACCEPT 2>/dev/null && added6=true
-        fi
-        if [ "$added6" = true ]; then
-            log Info "已动态更新防回环地址 IPv6: $local_ipv6"
-        fi
-    done
+    "${BOX_IPTABLES}" sync-local-ips >> "${RUN_LOG}" 2>> "${ERR_LOG}"
     clear_links
 }
 
 [ "$events" = "w" ] && {
-    rules_add;
-    sleep 1;
+    rules_add
+    sleep 1
     bin_pid=$(pidof "${bin_name}")
     if [ -n "${bin_pid}" ]; then
-        if [ "$ipv6" = "disable" ]; then
-            disable_ipv6;
-        elif ipv6_needs_restore; then
-            restore_ipv6_ra;
+        "${BOX_IPTABLES}" ipv6-refresh >> "${RUN_LOG}" 2>> "${ERR_LOG}"
+
+        rule_phase=$(cat "${state_dir}/iptables.phase" 2>/dev/null)
+        if [ "$rule_phase" = "ready" ] && [ ! -f "${module_dir}/disable" ] && [ ! -f "${box_path}/manual" ]; then
+            if ! check_out=$("${BOX_IPTABLES}" check 2>&1); then
+                printf '%s\n' "${check_out}" >> "${RUN_LOG}"
+                "${BOX_IPTABLES}" repair >> "${RUN_LOG}" 2>> "${ERR_LOG}" &
+            fi
         fi
     fi
 }
 
 { [ "$uptime_sec" -lt 360 ] && [ ! -f "$BOOT_STABLE_FLAG" ]; } && { sleep 60; rules_add; touch "$BOOT_STABLE_FLAG"; }
+exit 0
