@@ -7,8 +7,8 @@ module_dir="/data/adb/modules/Surfing"
 
 scripts=$(realpath "$0")
 scripts_dir=$(dirname "${scripts}")
-mkdir -p "${run_path}"
 source "${scripts_dir}/box.config"
+mkdir -p "${run_path}"
 
 wait_until_login() {
   local test_file="/sdcard/Android/.SURFINGTEST"

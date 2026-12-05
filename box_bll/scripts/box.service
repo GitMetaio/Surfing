@@ -10,8 +10,9 @@ scripts_dir=$(dirname "${scripts}")
 
 . "${scripts_dir}/box.config"
 
+state_dir="${state_dir:-/dev/.surfing}"
+mkdir -p "${state_dir}" "${run_path}" 2>/dev/null
 {
-    mkdir -p "${run_path}"
     mkdir -p "${box_path}/${bin_name}/log"
     find "${box_path}" -mtime +3 -type f -name "*.log" -exec rm -f {} +
 } >/dev/null 2>&1
@@ -33,6 +34,31 @@ log() {
             [ -t 1 ] && printf "\033[1;30m%s [%s]: %s\033[0m\n" "${now}" "$1" "$2" || echo "${now} [$1]: $2"
             ;;
     esac
+}
+
+start_lockdir="${state_dir}/service.start.lock.d"
+
+start_lock() {
+    local waited=0 owner
+    while ! mkdir "${start_lockdir}" 2>/dev/null; do
+        if [ -f "${start_lockdir}/pid" ]; then
+            owner=$(cat "${start_lockdir}/pid" 2>/dev/null)
+            if [ -z "$owner" ] || [ ! -d "/proc/$owner" ] || \
+               ! tr '\0' ' ' < "/proc/$owner/cmdline" 2>/dev/null | grep -q "box.service"; then
+                rm -rf "${start_lockdir}" 2>/dev/null
+                continue
+            fi
+        elif [ "$waited" -ge 2 ]; then
+            rm -rf "${start_lockdir}" 2>/dev/null
+            continue
+        fi
+        [ "$waited" -ge 15 ] && return 1
+        sleep 1
+        waited=$((waited + 1))
+    done
+    echo $$ > "${start_lockdir}/pid" 2>/dev/null
+    trap 'rm -rf "${start_lockdir}"' 0
+    return 0
 }
 
 get_bin_pid() {
@@ -197,24 +223,38 @@ case "$1" in
             exit 0
         fi
 
-        pids=$(pgrep -f "$0 start" | sort -n)
-        my_pid=$$
-        leader_pid=$(echo "${pids}" | head -n 1)
-        if [ "${my_pid}" -ne "${leader_pid}" ]; then
-            log Warn "环境检查: 已有规则实例在运行，本次已自动挂起 (PID: ${leader_pid})."
+        if ! start_lock; then
+            log Error "启动锁等待超时."
+            exit 1
+        fi
+
+        bin_pid=$(get_bin_pid)
+        if [ -n "${bin_pid}" ]; then
+            log Info "${bin_name} 核心已在后台稳健运行 (PID: ${bin_pid})."
             exit 0
         fi
 
+        my_pid=$$
+
         log Info "开始执行核心服务启动序列 (主控 PID: ${my_pid})."
-        if start_service; then
-            uptime_sec=$(cut -d. -f1 /proc/uptime)
-            [ "${uptime_sec%.*}" -lt 180 ] && log Info "检测到系统冷启动，正在同步运行环境." && sleep 5
-            wait_bin_listen || true
+        if ! start_service; then
+            exit 1
+        fi
+
+        uptime_sec=$(cut -d. -f1 /proc/uptime)
+        [ "${uptime_sec%.*}" -lt 180 ] && log Info "检测到系统冷启动，正在同步运行环境." && sleep 5
+        if ! wait_bin_listen; then
+            exit 1
         fi
         ;;
     stop)
         stop_service
         "${scripts_dir}/box.iptables" tun_forward_disable
+        if [ -n "$(get_bin_pid)" ]; then
+            log Error "${bin_name} 进程仍在运行，停止失败."
+            exit 1
+        fi
+        exit 0
         ;;
     restart)
         log Warn "正在执行服务热重启操作."

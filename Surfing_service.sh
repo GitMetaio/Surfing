@@ -1,5 +1,10 @@
 #!/system/bin/sh
 
+if [ "${SURFING_SERVICE_SHELL:-}" != "mksh" ]; then
+    export SURFING_SERVICE_SHELL=mksh
+    exec /system/bin/sh "$0" "$@"
+fi
+
 [ -f /dev/.surf_svc_boot ] && exit 0
 : > /dev/.surf_svc_boot
 
@@ -10,7 +15,6 @@ BASE_MODULES_DIR="/data/adb/modules"
 SURFING_DIR="${BASE_MODULES_DIR}/Surfing"
 SCRIPTS_DIR="/data/adb/box_bll/scripts"
 
-# Runtime state must live on tmpfs so a full reboot clears it.
 [ -f "${SCRIPTS_DIR}/box.config" ] && . "${SCRIPTS_DIR}/box.config"
 state_dir="${state_dir:-/dev/.surfing}"
 
@@ -18,7 +22,7 @@ state_dir="${state_dir:-/dev/.surfing}"
 until [ "$(getprop sys.boot_completed)" = "1" ]; do
   sleep 3
 done
-SURFING_BOOT=1 "${SCRIPTS_DIR}/start.sh"
+SURFING_BOOT=1 "${SCRIPTS_DIR}/start"
 ) &
 
 HOSTS_PATH="/data/adb/box_bll/clash/etc"

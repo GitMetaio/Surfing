@@ -285,6 +285,7 @@ set_perm_recursive "$BIN_PATH" 0 0 0755 0755
 set_perm_recursive "$BOX_BLL_PATH/clash/etc" 0 0 0755 0644
 set_perm "$service_dir/Surfing_service.sh" 0 0 0700
 
+rm -f "$BOX_BLL_PATH/scripts/start.sh"
 chmod ugo+x "$BOX_BLL_PATH/scripts/"*
 
 rm -f customize.sh
