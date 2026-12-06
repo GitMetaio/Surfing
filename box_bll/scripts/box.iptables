@@ -500,12 +500,18 @@ start_tproxy() {
 start_tproxy_restore() {
   local v6=false
   local use_nat_table=true
-  local base mfile nfile ffile rfile restore
+  local base mfile nfile ffile rfile restore gate_file
   local localhost icmp_p
   local need_bypass=false need_dns=false
 
   [ "${iptables}" = "${SYS_IP6TABLES} -w 100" ] && v6=true
   [ "$v6" = "true" ] && use_nat_table=false
+  if [ "$v6" = "true" ]; then
+    gate_file="${state_dir:-/dev/.surfing}/iptables.gates.6"
+  else
+    gate_file="${state_dir:-/dev/.surfing}/iptables.gates.4"
+  fi
+  rm -f "$gate_file"
 
   if [ "$use_nat_table" = "true" ]; then
     log Info "正在注入: IPv4 TPROXY 防火墙规则."
@@ -702,20 +708,35 @@ start_tproxy_restore() {
       echo ':CLASH_DNS_LOCAL - [0:0]'
     fi
     echo ':DIVERT - [0:0]'
+    echo ':SURF_GATE_ON - [0:0]'
     cat "$mfile"
+    echo '-I BOX_EXTERNAL 1 -m comment --comment SURF_GATE_ON -j SURF_GATE_ON'
+    echo '-I BOX_LOCAL 1 -m comment --comment SURF_GATE_ON -j SURF_GATE_ON'
+    echo '-I DIVERT 1 -m comment --comment SURF_GATE_ON -j SURF_GATE_ON'
+    if [ "$v6" = "true" ] && [ "$need_dns" = "true" ]; then
+      echo '-I CLASH_DNS_EXTERNAL 1 -m comment --comment SURF_GATE_ON -j SURF_GATE_ON'
+      echo '-I CLASH_DNS_LOCAL 1 -m comment --comment SURF_GATE_ON -j SURF_GATE_ON'
+    fi
     echo 'COMMIT'
     if [ "$v6" != "true" ]; then
       echo '*nat'
       if [ "$need_dns" = "true" ]; then
         echo ':CLASH_DNS_EXTERNAL - [0:0]'
         echo ':CLASH_DNS_LOCAL - [0:0]'
+        echo ':SURF_GATE_ON - [0:0]'
       fi
       cat "$nfile"
+      if [ "$need_dns" = "true" ]; then
+        echo '-I CLASH_DNS_EXTERNAL 1 -m comment --comment SURF_GATE_ON -j SURF_GATE_ON'
+        echo '-I CLASH_DNS_LOCAL 1 -m comment --comment SURF_GATE_ON -j SURF_GATE_ON'
+      fi
       echo 'COMMIT'
     fi
     echo '*filter'
     echo ':BOX_INPUT_FILTER - [0:0]'
+    echo ':SURF_GATE_ON - [0:0]'
     cat "$ffile"
+    echo '-I BOX_INPUT_FILTER 1 -m comment --comment SURF_GATE_ON -j SURF_GATE_ON'
     echo 'COMMIT'
   } > "$rfile"
 
@@ -764,6 +785,21 @@ start_tproxy_restore() {
   fi
   [ "$v6" != "true" ] && log Info "Mangle 链及 DIVERT 策略部署完成."
 
+  {
+    echo "mangle BOX_EXTERNAL"
+    echo "mangle BOX_LOCAL"
+    echo "mangle DIVERT"
+    if [ "$v6" = "true" ] && [ "$need_dns" = "true" ]; then
+      echo "mangle CLASH_DNS_EXTERNAL"
+      echo "mangle CLASH_DNS_LOCAL"
+    fi
+    if [ "$v6" != "true" ] && [ "$need_dns" = "true" ]; then
+      echo "nat CLASH_DNS_EXTERNAL"
+      echo "nat CLASH_DNS_LOCAL"
+    fi
+    echo "filter BOX_INPUT_FILTER"
+  } > "$gate_file"
+
   rm -f "$mfile" "$nfile" "$ffile" "$rfile"
   return 0
 }
@@ -810,6 +846,11 @@ stop_tproxy() {
     ${iptables} -t mangle -X BOX_LOCAL
     ${iptables} -t mangle -F DIVERT
     ${iptables} -t mangle -X DIVERT
+
+    for table in mangle nat filter; do
+      ${iptables} -t $table -F SURF_GATE_ON 2>/dev/null
+      ${iptables} -t $table -X SURF_GATE_ON 2>/dev/null
+    done
 
     if [ "${iptables}" = "${SYS_IP6TABLES} -w 100" ]; then
       ${iptables} -t mangle -F LOCAL_IP_V6
@@ -1225,6 +1266,7 @@ destroy_all_rules() {
   } >/dev/null 2>&1
 }
 state_dir="${state_dir:-/dev/.surfing}"
+iptables_gate_file="${state_dir}/iptables.gate"
 module_dir="/data/adb/modules/Surfing"
 mkdir -p "${state_dir}" "${run_path}" 2>/dev/null
 chmod 700 "${state_dir}" 2>/dev/null
@@ -1600,6 +1642,11 @@ check_clean() {
   check_chain "${SYS_IP6TABLES}" mangle LOCAL_IP_V6 && bad="${bad} ip6/mangle/LOCAL_IP_V6"
 
   for table in mangle nat filter; do
+    check_chain "${SYS_IPTABLES}" "$table" SURF_GATE_ON && bad="${bad} $table/SURF_GATE_ON"
+    check_chain "${SYS_IP6TABLES}" "$table" SURF_GATE_ON && bad="${bad} ip6/$table/SURF_GATE_ON"
+  done
+
+  for table in mangle nat filter; do
     check_chain "${SYS_IPTABLES}" "$table" NET_BYPASS && bad="${bad} $table/NET_BYPASS"
     check_chain "${SYS_IP6TABLES}" "$table" NET_BYPASS && bad="${bad} ip6/$table/NET_BYPASS"
   done
@@ -1639,6 +1686,76 @@ iptables_phase() {
 
 phase_value() {
   cat "${state_dir}/iptables.phase" 2>/dev/null
+}
+
+gate_lists_ready() {
+  [ -s "${state_dir}/iptables.gates.4" ] || return 1
+  [ "${ipv6}" != "enable" ] || [ -s "${state_dir}/iptables.gates.6" ]
+}
+
+gate_set() {
+  local mode="$1" marker target cmd table chain first count=0 gate_files gf
+  gate_lists_ready || return 1
+  if [ "$mode" = "arm" ]; then
+    marker="SURF_GATE_ON"
+    target="SURF_GATE_ON"
+  else
+    marker="SURF_GATE_OFF"
+    target="RETURN"
+  fi
+
+  gate_files=""
+  for gf in "${state_dir}/iptables.gates.4" "${state_dir}/iptables.gates.6"; do
+    [ -s "$gf" ] && gate_files="${gate_files} ${gf}"
+  done
+  [ -n "$gate_files" ] || return 1
+
+  for gf in $gate_files; do
+    case "${gf##*.}" in
+      4) cmd="${SYS_IPTABLES} -w 20" ;;
+      6) cmd="${SYS_IP6TABLES} -w 20" ;;
+      *) continue ;;
+    esac
+    while read -r table chain; do
+      [ -n "$table" ] && [ -n "$chain" ] || continue
+      first=$($cmd -t "$table" -S "$chain" 2>/dev/null | sed -n '2p')
+      printf '%s' "$first" | grep -q "SURF_GATE_" || return 1
+      $cmd -t "$table" -R "$chain" 1 -m comment --comment "$marker" -j "$target" || return 1
+      count=$((count + 1))
+    done < "$gf"
+  done
+
+  [ "$count" -gt 0 ] || return 1
+  printf '%s\n' "$mode" > "$iptables_gate_file" 2>/dev/null
+  return 0
+}
+
+gate_check() {
+  local expected="$1" marker cmd table chain first count=0 gate_files gf
+  gate_lists_ready || return 1
+  [ "$expected" = "arm" ] && marker="SURF_GATE_ON" || marker="SURF_GATE_OFF"
+
+  gate_files=""
+  for gf in "${state_dir}/iptables.gates.4" "${state_dir}/iptables.gates.6"; do
+    [ -s "$gf" ] && gate_files="${gate_files} ${gf}"
+  done
+  [ -n "$gate_files" ] || return 1
+
+  for gf in $gate_files; do
+    case "${gf##*.}" in
+      4) cmd="${SYS_IPTABLES} -w 10" ;;
+      6) cmd="${SYS_IP6TABLES} -w 10" ;;
+      *) continue ;;
+    esac
+    while read -r table chain; do
+      [ -n "$table" ] && [ -n "$chain" ] || continue
+      first=$($cmd -t "$table" -S "$chain" 2>/dev/null | sed -n '2p')
+      printf '%s' "$first" | grep -q "$marker" || return 1
+      count=$((count + 1))
+    done < "$gf"
+  done
+
+  [ "$count" -gt 0 ]
 }
 
 iptables_lock() {
@@ -1692,6 +1809,11 @@ finish_enable() {
   write_method "$method"
   if check_rules "$method"; then
     iptables_phase ready
+    if gate_check arm >/dev/null 2>&1; then
+      printf '%s\n' "arm" > "$iptables_gate_file" 2>/dev/null
+    else
+      rm -f "$iptables_gate_file" 2>/dev/null
+    fi
     echo 0 > "${state_dir}/iptables.repair_cnt"
     audit "ready method=${method} pid=$$"
     return 0
@@ -1707,6 +1829,7 @@ finish_enable() {
 finish_disable() {
   if check_clean; then
     iptables_phase stopped
+    rm -f "$iptables_gate_file" "${state_dir}/iptables.gates.4" "${state_dir}/iptables.gates.6" 2>/dev/null
     audit "stopped pid=$$"
     return 0
   fi
@@ -1740,6 +1863,9 @@ case "$1" in
   tun_forward_disable)
     iptables_lock 60 || { log Error "iptables: 规则锁等待超时 (PID: $$)."; exit 1; }
     ;;
+  arm|disarm)
+    iptables_lock 5 || { audit "gate-skip-busy $1 pid=$$"; exit 75; }
+    ;;
   sync-local-ips|ipv6-refresh)
     iptables_lock 0 || { audit "skip-busy $1 pid=$$"; exit 75; }
     ;;
@@ -1750,7 +1876,8 @@ esac
 
 case "$1" in
   enable)
-    rm -f "${state_dir}/iptables_disabled"
+    rm -f "${state_dir}/iptables_disabled" "$iptables_gate_file" \
+          "${state_dir}/iptables.gates.4" "${state_dir}/iptables.gates.6"
     iptables_phase building
     audit "enable-start pid=$$"
     log Info "iptables: 正在初始化 (PID: $$)."
@@ -1893,6 +2020,26 @@ case "$1" in
     exec "${scripts}" enable
     ;;
 
+  arm)
+    if gate_set arm; then
+      iptables_unlock
+      exit 0
+    fi
+    iptables_unlock
+    log Warn "门控未就绪，执行完整重建."
+    exec "${scripts}" enable
+    ;;
+
+  disarm)
+    if gate_set disarm; then
+      iptables_unlock
+      exit 0
+    fi
+    iptables_unlock
+    log Warn "门控未就绪，执行完整卸载."
+    exec "${scripts}" disable
+    ;;
+
   sync-local-ips)
     sync_local_ips
     rc=$?
@@ -1927,6 +2074,18 @@ case "$1" in
     ;;
 
   check)
+    check_rules "$(effective_method)"
+    exit $?
+    ;;
+
+  check-fast)
+    [ "$(phase_value)" = "ready" ] || exit 1
+    if gate_lists_ready; then
+      expected=$(cat "$iptables_gate_file" 2>/dev/null)
+      [ -n "$expected" ] || exit 1
+      gate_check "$expected"
+      exit $?
+    fi
     check_rules "$(effective_method)"
     exit $?
     ;;
@@ -2023,7 +2182,7 @@ case "$1" in
     ;;
 
   *)
-    log Error "相关指令: $0 {enable|disable|renew|repair|check|check-clean|sync-local-ips|ipv6-refresh|bypass-enable|bypass-disable|bypass-present|enable_ipv6|disable_ipv6|tun_forward_enable|tun_forward_disable}"
+    log Error "相关指令: $0 {enable|disable|renew|arm|disarm|repair|check|check-fast|check-clean|sync-local-ips|ipv6-refresh|bypass-enable|bypass-disable|bypass-present|enable_ipv6|disable_ipv6|tun_forward_enable|tun_forward_disable}"
     ;;
 esac
 fi

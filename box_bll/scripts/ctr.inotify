@@ -227,13 +227,13 @@ bypass_stop_service() {
         service_unlock
         return 1
     fi
-    if "${BOX_IPTABLES}" disable >> "${RUN_LOG}" 2>> "${ERR_LOG}"; then
+    if "${BOX_IPTABLES}" disarm >> "${RUN_LOG}" 2>> "${ERR_LOG}"; then
         touch "${variab_dir}/wifi_bypassed"
         service_unlock
         return 0
     fi
     service_unlock
-    log_msg "[ERROR] Failed to disable proxy rules; bypass stop incomplete."
+    log_msg "[ERROR] Failed to disarm proxy rules; bypass stop incomplete."
     return 1
 }
 
@@ -259,9 +259,9 @@ bypass_resume_service() {
         service_unlock
         return 1
     fi
-    if "${BOX_IPTABLES}" check >/dev/null 2>&1; then
+    if "${BOX_IPTABLES}" arm >> "${RUN_LOG}" 2>> "${ERR_LOG}"; then
         rm -f "${variab_dir}/wifi_bypassed"
-        log_msg "[DEBUG] Proxy rules already healthy; skip rebuild."
+        log_msg "[INFO] Proxy rules resumed."
         service_unlock
         return 0
     fi
@@ -364,7 +364,7 @@ apply_wifi_bypass() {
 maybe_repair_rules() {
     [ "$from_iptables" = "1" ] && return 0
     [ "$(cat "${state_dir}/iptables.phase" 2>/dev/null)" = "ready" ] || return 0
-    "${BOX_IPTABLES}" check >/dev/null 2>&1 && return 0
+    "${BOX_IPTABLES}" check-fast >/dev/null 2>&1 && return 0
     "${BOX_IPTABLES}" repair >> "${RUN_LOG}" 2>> "${ERR_LOG}" &
 }
 

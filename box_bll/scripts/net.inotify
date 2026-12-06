@@ -78,7 +78,7 @@ rules_add() {
 
         rule_phase=$(cat "${state_dir}/iptables.phase" 2>/dev/null)
         if [ "$rule_phase" = "ready" ] && [ ! -f "${module_dir}/disable" ] && [ ! -f "${box_path}/manual" ]; then
-            if ! check_out=$("${BOX_IPTABLES}" check 2>&1); then
+            if ! check_out=$("${BOX_IPTABLES}" check-fast 2>&1); then
                 printf '%s\n' "${check_out}" >> "${RUN_LOG}"
                 "${BOX_IPTABLES}" repair >> "${RUN_LOG}" 2>> "${ERR_LOG}" &
             fi
