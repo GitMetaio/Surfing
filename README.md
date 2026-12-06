@@ -229,6 +229,37 @@ Android user group IDs:
 
 </details>
 
+#
+
+<details>
+<summary>7. Shell</summary>
+
+Surfing control is split into the module master switch, service process, iptables rules and network events
+
+Full reference and state files: [Operations documentation (Chinese)](docs/control-commands.md)
+
+> The `box.*` commands live in `/data/adb/box_bll/scripts/` and require Root
+
+### Common commands
+
+| Purpose | Command | Description |
+|---|---|---|
+| Full stop | `touch /data/adb/modules/Surfing/disable` | Stop the core and clean all rules |
+| Full start | `rm -f /data/adb/modules/Surfing/disable` | Start the core and rebuild all rules |
+| Stop core | `box.service stop` | Stops the core only, keeps rules |
+| Start core | `box.service start` | Starts the core, does not build rules |
+| Pause proxy | `box.iptables disarm` | Keeps the chains for fast resume |
+| Resume proxy | `box.iptables arm` | Arms the gate only |
+| Full rebuild | `box.iptables enable` | Builds rules and self-checks |
+| Full cleanup | `box.iptables disable` | Removes rules, gates and state |
+| Check | `box.iptables check` | Full rule check |
+| Fast check | `box.iptables check-fast` | Checks phase and gate only |
+| Repair | `box.iptables repair` | Repairs after a failed check |
+
+> **Note**: `box.service stop` only stops the core
+
+</details>
+
 ---
 
 <a href="./LICENSE">

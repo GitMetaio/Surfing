@@ -220,6 +220,37 @@
 
 </details>
 
+#
+
+<details>
+<summary>7. Shell</summary>
+
+Surfing 的控制分为模块总开关、服务进程、iptables 规则和网络事件
+
+完整说明、状态文件和故障场景见 [操作文档](docs/control-commands.md)
+
+> 下文 `box.*` 命令位于 `/data/adb/box_bll/scripts/`，均需要 Root
+
+### 常用命令
+
+| 需求 | 命令 | 说明 |
+|---|---|---|
+| 彻底关闭 | `touch /data/adb/modules/Surfing/disable` | 停止核心并完整清理规则 |
+| 彻底开启 | `rm -f /data/adb/modules/Surfing/disable` | 启动核心并完整重建规则 |
+| 只停核心 | `box.service stop` | 只停止核心，不清理规则 |
+| 启动核心 | `box.service start` | 启动核心，不构建规则 |
+| 临时暂停代理 | `box.iptables disarm` | 保留常驻链，快速恢复 |
+| 恢复代理 | `box.iptables arm` | 只打开门控 |
+| 完整重建规则 | `box.iptables enable` | 构建并自检 |
+| 完整清理规则 | `box.iptables disable` | 清理规则、gate 和状态 |
+| 检查规则 | `box.iptables check` | 完整规则检查 |
+| 快速检查 | `box.iptables check-fast` | 检查 phase 和 gate |
+| 自动修复 | `box.iptables repair` | 检查失败后修复 |
+
+> **注意**：`box.service stop` 只停止核心，不清理规则
+
+</details>
+
 ---
 
 <a href="./LICENSE">
