@@ -4,6 +4,8 @@ export PATH="/data/adb/box_bll/bin:$PATH"
 SYS_IP="/system/bin/ip"
 SYS_IPTABLES="/system/bin/iptables"
 SYS_IP6TABLES="/system/bin/ip6tables"
+SYS_IPTABLES_RESTORE="/system/bin/iptables-restore"
+SYS_IP6TABLES_RESTORE="/system/bin/ip6tables-restore"
 
 scripts=$(realpath "$0")
 scripts_dir=$(dirname "${scripts}")
@@ -252,7 +254,7 @@ stop_redirect() {
   } >/dev/null 2>&1
 }
 
-start_tproxy() {
+start_tproxy_legacy() {
   use_nat_table=true
   if [ "${iptables}" = "${SYS_IP6TABLES} -w 100" ]; then
       use_nat_table=false
@@ -471,6 +473,299 @@ start_tproxy() {
     ${SYS_IPTABLES} -w 100 -t nat -A OUTPUT -d "${fake_ip_range_v4}" -p icmp -j DNAT --to-destination 127.0.0.1
     ${SYS_IPTABLES} -w 100 -t nat -A PREROUTING -d "${fake_ip_range_v4}" -p icmp -j DNAT --to-destination 127.0.0.1
   fi
+}
+
+start_tproxy_restore_supported() {
+  [ "${BOX_IPTABLES_LEGACY:-0}" != "1" ] || return 1
+  [ -x "${SYS_IPTABLES_RESTORE}" ] || return 1
+  [ -x "${SYS_IP6TABLES_RESTORE}" ] || return 1
+  return 0
+}
+
+start_tproxy() {
+  if ! start_tproxy_restore_supported; then
+    start_tproxy_legacy
+    return $?
+  fi
+
+  if start_tproxy_restore; then
+    return 0
+  fi
+
+  log Warn "批量规则构建失败，回退逐条模式."
+  stop_tproxy >/dev/null 2>&1
+  start_tproxy_legacy
+}
+
+start_tproxy_restore() {
+  local v6=false
+  local use_nat_table=true
+  local base mfile nfile ffile rfile restore
+  local localhost icmp_p
+  local need_bypass=false need_dns=false
+
+  [ "${iptables}" = "${SYS_IP6TABLES} -w 100" ] && v6=true
+  [ "$v6" = "true" ] && use_nat_table=false
+
+  if [ "$use_nat_table" = "true" ]; then
+    log Info "正在注入: IPv4 TPROXY 防火墙规则."
+  else
+    log Info "正在注入: IPv6 TPROXY 防火墙规则."
+  fi
+
+  base="${state_dir:-/dev/.surfing}/tproxy-build.$$"
+  mfile="${base}.mangle"
+  nfile="${base}.nat"
+  ffile="${base}.filter"
+  rfile="${base}.restore"
+  : > "$mfile"
+  : > "$nfile"
+  : > "$ffile"
+  : > "$rfile"
+
+  if [ "$v6" = "true" ]; then
+    ${SYS_IP} -6 rule add fwmark "${mark_id}" table "${table_id}" pref "${table_id}"
+    ${SYS_IP} -6 route add local default dev lo table "${table_id}"
+  else
+    ${SYS_IP} rule add fwmark "${mark_id}" table "${table_id}" pref "${table_id}"
+    ${SYS_IP} route add local default dev lo table "${table_id}"
+  fi
+
+  printf '%s\n' "-A BOX_EXTERNAL -p tcp -m socket --transparent -j MARK --set-xmark ${mark_id}" >> "$mfile"
+  printf '%s\n' "-A BOX_EXTERNAL -p udp -m socket --transparent -j MARK --set-xmark ${mark_id}" >> "$mfile"
+  printf '%s\n' "-A BOX_EXTERNAL -m socket -j RETURN" >> "$mfile"
+
+  if [ "$v6" = "true" ]; then
+    printf '%s\n' "-A BOX_EXTERNAL -s fe80::/10 -j RETURN" >> "$mfile"
+    for subnet6 in "${intranet6[@]}"; do
+      printf '%s\n' "-A BOX_EXTERNAL -d ${subnet6} -p udp ! --dport 53 -j RETURN" >> "$mfile"
+      printf '%s\n' "-A BOX_EXTERNAL -d ${subnet6} ! -p udp -j RETURN" >> "$mfile"
+    done
+    printf '%s\n' "-A BOX_EXTERNAL -j LOCAL_IP_V6" >> "$mfile"
+  else
+    for subnet in "${intranet[@]}"; do
+      printf '%s\n' "-A BOX_EXTERNAL -d ${subnet} -j RETURN" >> "$mfile"
+    done
+    printf '%s\n' "-A BOX_EXTERNAL -j LOCAL_IP_V4" >> "$mfile"
+  fi
+
+  printf '%s\n' "-A BOX_EXTERNAL -p tcp -i lo -j TPROXY --on-port ${tproxy_port} --tproxy-mark ${mark_id}" >> "$mfile"
+  printf '%s\n' "-A BOX_EXTERNAL -p udp -i lo -j TPROXY --on-port ${tproxy_port} --tproxy-mark ${mark_id}" >> "$mfile"
+
+  if [ "${#ap_list[@]}" -ne 0 ]; then
+    if [ "${enable_ap_proxy:-true}" = "true" ]; then
+      for ap in "${ap_list[@]}"; do
+        printf '%s\n' "-A BOX_EXTERNAL -p tcp -i ${ap} -j TPROXY --on-port ${tproxy_port} --tproxy-mark ${mark_id}" >> "$mfile"
+        printf '%s\n' "-A BOX_EXTERNAL -p udp -i ${ap} -j TPROXY --on-port ${tproxy_port} --tproxy-mark ${mark_id}" >> "$mfile"
+      done
+    fi
+  fi
+
+  printf '%s\n' "-I PREROUTING -j BOX_EXTERNAL" >> "$mfile"
+
+  if [ "${#ignore_out_list[@]}" -ne 0 ]; then
+    for ignore in "${ignore_out_list[@]}"; do
+      printf '%s\n' "-A BOX_LOCAL -o ${ignore} -j RETURN" >> "$mfile"
+    done
+  fi
+
+  if [ "$v6" = "true" ]; then
+    printf '%s\n' "-A BOX_LOCAL -s fe80::/10 -j RETURN" >> "$mfile"
+    for subnet6 in "${intranet6[@]}"; do
+      printf '%s\n' "-A BOX_LOCAL -d ${subnet6} -p udp ! --dport 53 -j RETURN" >> "$mfile"
+      printf '%s\n' "-A BOX_LOCAL -d ${subnet6} ! -p udp -j RETURN" >> "$mfile"
+    done
+    printf '%s\n' "-A BOX_LOCAL -j LOCAL_IP_V6" >> "$mfile"
+  else
+    for subnet in "${intranet[@]}"; do
+      printf '%s\n' "-A BOX_LOCAL -d ${subnet} -j RETURN" >> "$mfile"
+    done
+    printf '%s\n' "-A BOX_LOCAL -j LOCAL_IP_V4" >> "$mfile"
+  fi
+
+  if [ "${proxy_mode}" = "blacklist" ]; then
+    if [ "${#gid_list[@]}" -ne 0 ]; then
+      for gid in "${gid_list[@]}"; do
+        printf '%s\n' "-A BOX_LOCAL -m owner --gid-owner ${gid} -j RETURN" >> "$mfile"
+      done
+    fi
+    if [ "${#uid_list[@]}" -eq 0 ]; then
+      printf '%s\n' "-A BOX_LOCAL -p tcp -j MARK --set-xmark ${mark_id}" >> "$mfile"
+      printf '%s\n' "-A BOX_LOCAL -p udp -j MARK --set-xmark ${mark_id}" >> "$mfile"
+    else
+      need_bypass=true
+      for appid in "${uid_list[@]}"; do
+        printf '%s\n' "-A BOX_BYPASS -m owner --uid-owner ${appid} -j ACCEPT" >> "$mfile"
+      done
+      printf '%s\n' "-A BOX_LOCAL -j BOX_BYPASS" >> "$mfile"
+      printf '%s\n' "-A BOX_LOCAL -p tcp -j MARK --set-xmark ${mark_id}" >> "$mfile"
+      printf '%s\n' "-A BOX_LOCAL -p udp -j MARK --set-xmark ${mark_id}" >> "$mfile"
+    fi
+  elif [ "${proxy_mode}" = "whitelist" ]; then
+    if [ "${#uid_list[@]}" -ne 0 ]; then
+      for appid in "${uid_list[@]}"; do
+        printf '%s\n' "-A BOX_LOCAL -p tcp -m owner --uid-owner ${appid} -j MARK --set-xmark ${mark_id}" >> "$mfile"
+        printf '%s\n' "-A BOX_LOCAL -p udp -m owner --uid-owner ${appid} -j MARK --set-xmark ${mark_id}" >> "$mfile"
+      done
+    fi
+    if [ "${#gid_list[@]}" -ne 0 ]; then
+      for gid in "${gid_list[@]}"; do
+        printf '%s\n' "-A BOX_LOCAL -p tcp -m owner --gid-owner ${gid} -j MARK --set-xmark ${mark_id}" >> "$mfile"
+        printf '%s\n' "-A BOX_LOCAL -p udp -m owner --gid-owner ${gid} -j MARK --set-xmark ${mark_id}" >> "$mfile"
+      done
+    fi
+  fi
+
+  if [ -n "${box_user}" ]; then
+    printf '%s\n' "-I BOX_LOCAL 1 -m owner --uid-owner ${box_user} --gid-owner ${box_group} -j RETURN" >> "$mfile"
+  fi
+
+  printf '%s\n' "-I BOX_LOCAL 2 -j CONNMARK --restore-mark --nfmask ${mark_id%%/*} --ctmask ${mark_id%%/*}" >> "$mfile"
+  printf '%s\n' "-I BOX_LOCAL 3 -m mark --mark ${mark_id} -j ACCEPT" >> "$mfile"
+
+  if [ "$use_nat_table" = "true" ]; then
+    printf '%s\n' "-I BOX_LOCAL 4 -p udp --dport 53 -j RETURN" >> "$mfile"
+    printf '%s\n' "-I BOX_LOCAL 5 -p tcp --dport 53 -j RETURN" >> "$mfile"
+    printf '%s\n' "-I BOX_EXTERNAL 1 -p udp --dport 53 -j RETURN" >> "$mfile"
+    printf '%s\n' "-I BOX_EXTERNAL 2 -p tcp --dport 53 -j RETURN" >> "$mfile"
+  fi
+
+  if [ "${bypass_ike_natt:-false}" = "true" ]; then
+    for port in "${bypass_ike_natt_ports[@]}"; do
+      printf '%s\n' "-I BOX_LOCAL 1 -p udp --dport ${port} -j RETURN" >> "$mfile"
+    done
+  fi
+
+  printf '%s\n' "-A BOX_LOCAL -j CONNMARK --save-mark --nfmask ${mark_id%%/*} --ctmask ${mark_id%%/*}" >> "$mfile"
+  printf '%s\n' "-I OUTPUT -j BOX_LOCAL" >> "$mfile"
+
+  localhost="127.0.0.1"
+  icmp_p="icmp"
+  [ "$v6" = "true" ] && localhost="::1" && icmp_p="ipv6-icmp"
+  printf '%s\n' "-A BOX_INPUT_FILTER -i lo -j RETURN" >> "$ffile"
+  printf '%s\n' "-A BOX_INPUT_FILTER -p ${icmp_p} -j RETURN" >> "$ffile"
+  printf '%s\n' "-A BOX_INPUT_FILTER -d ${localhost} -j DROP" >> "$ffile"
+  printf '%s\n' "-I INPUT -j BOX_INPUT_FILTER" >> "$ffile"
+
+  if { [ "${mihomo_dns_forward}" = "true" ] && [ "${bin_name}" = "mihomo" ]; } || [ "${bin_name}" = "clash" ]; then
+    need_dns=true
+    if [ "$use_nat_table" = "true" ]; then
+      if [ "${enable_ap_proxy:-true}" != "true" ] && [ "${#ap_list[@]}" -ne 0 ]; then
+        for ap in "${ap_list[@]}"; do
+          printf '%s\n' "-A CLASH_DNS_EXTERNAL -i ${ap} -j RETURN" >> "$nfile"
+        done
+      fi
+      printf '%s\n' "-A CLASH_DNS_EXTERNAL -p udp --dport 53 -j REDIRECT --to-ports ${clash_dns_port}" >> "$nfile"
+      printf '%s\n' "-I PREROUTING -j CLASH_DNS_EXTERNAL" >> "$nfile"
+      if [ -n "${box_user}" ]; then
+        printf '%s\n' "-I CLASH_DNS_LOCAL 1 -m owner --uid-owner ${box_user} --gid-owner ${box_group} -j RETURN" >> "$nfile"
+      fi
+      printf '%s\n' "-A CLASH_DNS_LOCAL -p udp --dport 53 -j REDIRECT --to-ports ${clash_dns_port}" >> "$nfile"
+      printf '%s\n' "-I OUTPUT -j CLASH_DNS_LOCAL" >> "$nfile"
+    else
+      if [ "${enable_ap_proxy:-true}" != "true" ] && [ "${#ap_list[@]}" -ne 0 ]; then
+        for ap in "${ap_list[@]}"; do
+          printf '%s\n' "-A CLASH_DNS_EXTERNAL -i ${ap} -j RETURN" >> "$mfile"
+        done
+      fi
+      printf '%s\n' "-A CLASH_DNS_EXTERNAL -p udp --dport 53 -j TPROXY --on-port ${tproxy_port} --tproxy-mark ${mark_id}" >> "$mfile"
+      printf '%s\n' "-I PREROUTING -j CLASH_DNS_EXTERNAL" >> "$mfile"
+      if [ -n "${box_user}" ]; then
+        printf '%s\n' "-I CLASH_DNS_LOCAL 1 -m owner --uid-owner ${box_user} --gid-owner ${box_group} -j RETURN" >> "$mfile"
+      fi
+      printf '%s\n' "-A CLASH_DNS_LOCAL -p udp --dport 53 -j MARK --set-xmark ${mark_id}" >> "$mfile"
+      printf '%s\n' "-I OUTPUT -j CLASH_DNS_LOCAL" >> "$mfile"
+    fi
+  fi
+
+  printf '%s\n' "-A DIVERT -j MARK --set-xmark ${mark_id}" >> "$mfile"
+  printf '%s\n' "-A DIVERT -j ACCEPT" >> "$mfile"
+  printf '%s\n' "-I PREROUTING -p tcp -m socket -j DIVERT" >> "$mfile"
+
+  if [ "$use_nat_table" = "true" ]; then
+    printf '%s\n' "-A OUTPUT -d ${fake_ip_range_v4} -p icmp -j DNAT --to-destination 127.0.0.1" >> "$nfile"
+    printf '%s\n' "-A PREROUTING -d ${fake_ip_range_v4} -p icmp -j DNAT --to-destination 127.0.0.1" >> "$nfile"
+  fi
+
+  {
+    echo '*mangle'
+    echo ':BOX_EXTERNAL - [0:0]'
+    echo ':BOX_LOCAL - [0:0]'
+    [ "$need_bypass" = "true" ] && echo ':BOX_BYPASS - [0:0]'
+    if [ "$v6" = "true" ]; then
+      echo ':LOCAL_IP_V6 - [0:0]'
+    else
+      echo ':LOCAL_IP_V4 - [0:0]'
+    fi
+    if [ "$v6" = "true" ] && [ "$need_dns" = "true" ]; then
+      echo ':CLASH_DNS_EXTERNAL - [0:0]'
+      echo ':CLASH_DNS_LOCAL - [0:0]'
+    fi
+    echo ':DIVERT - [0:0]'
+    cat "$mfile"
+    echo 'COMMIT'
+    if [ "$v6" != "true" ]; then
+      echo '*nat'
+      if [ "$need_dns" = "true" ]; then
+        echo ':CLASH_DNS_EXTERNAL - [0:0]'
+        echo ':CLASH_DNS_LOCAL - [0:0]'
+      fi
+      cat "$nfile"
+      echo 'COMMIT'
+    fi
+    echo '*filter'
+    echo ':BOX_INPUT_FILTER - [0:0]'
+    cat "$ffile"
+    echo 'COMMIT'
+  } > "$rfile"
+
+  if [ "$v6" = "true" ]; then
+    restore="${SYS_IP6TABLES_RESTORE}"
+  else
+    restore="${SYS_IPTABLES_RESTORE}"
+  fi
+
+  if ! ${restore} --noflush --wait < "$rfile"; then
+    log Error "iptables-restore 应用规则失败."
+    rm -f "$mfile" "$nfile" "$ffile" "$rfile"
+    return 1
+  fi
+
+  if [ "${#ap_list[@]}" -ne 0 ]; then
+    if [ "${enable_ap_proxy:-true}" = "true" ]; then
+      [ "$v6" != "true" ] && log Info "外部接口: [${ap_list[*]}] TPROXY 劫持已就绪."
+    else
+      [ "$v6" != "true" ] && log Info "热点代理已关闭 (enable_ap_proxy=false): 外部接口 [${ap_list[*]}] 将绕过 TPROXY 劫持."
+    fi
+  fi
+  if [ "${#gid_list[@]}" -ne 0 ] && [ "${proxy_mode}" = "blacklist" ]; then
+    [ "$v6" != "true" ] && log Info "权限过滤: 已绕过 GID [${gid_list[*]}]."
+  elif [ "${#gid_list[@]}" -ne 0 ] && [ "${proxy_mode}" = "whitelist" ]; then
+    [ "$v6" != "true" ] && log Info "权限过滤: 已接管 GID [${gid_list[*]}]."
+  fi
+  if [ "${proxy_mode}" = "blacklist" ]; then
+    if [ "${#uid_list[@]}" -eq 0 ]; then
+      [ "$v6" != "true" ] && log Info "代理模式: [全局模式] 已接管所有应用流量."
+    else
+      [ "$v6" != "true" ] && log Info "代理模式: [黑名单] 已接管指定范围外的应用."
+    fi
+  elif [ "${proxy_mode}" = "whitelist" ] && [ "${#uid_list[@]}" -ne 0 ]; then
+    [ "$v6" != "true" ] && log Info "代理模式: [白名单] 已接管指定范围内的应用."
+  fi
+  if [ "${bypass_ike_natt:-false}" = "true" ]; then
+    [ "$v6" != "true" ] && log Info "原生放行: IKE/NAT-T (UDP ${bypass_ike_natt_ports[*]}) 已生效."
+  fi
+  if [ "$need_dns" = "true" ]; then
+    if [ "$use_nat_table" = "true" ]; then
+      log Info "DNS 策略: [IPv4] 全局 UDP/53 劫持转发 (NAT) 已挂载."
+    else
+      log Info "DNS 策略: [IPv6] 全局 UDP/53 透明劫持 (Mangle) 已挂载."
+    fi
+  fi
+  [ "$v6" != "true" ] && log Info "Mangle 链及 DIVERT 策略部署完成."
+
+  rm -f "$mfile" "$nfile" "$ffile" "$rfile"
+  return 0
 }
 
 stop_tproxy() {
@@ -894,6 +1189,16 @@ ap_dns_bypass_enable() {
     [ -n "${bypass_dns}" ] && log Info "热点 DNS 旁路: 网关 53 已重定向至 [${bypass_dns}:53]."
 }
 
+surfing_rules_present() {
+  local dump="" save
+  for save in "/system/bin/iptables-save" "/system/bin/ip6tables-save"; do
+    [ -x "$save" ] || return 0
+    dump="${dump}$(${save} 2>/dev/null)
+"
+  done
+  printf '%s' "$dump" | grep -qE 'BOX_(EXTERNAL|LOCAL|INPUT_FILTER|BYPASS)|CLASH_DNS_(EXTERNAL|LOCAL)|DIVERT|LOCAL_IP_V[46]'
+}
+
 destroy_all_rules() {
   {
     local target_chains="BOX_LOCAL BOX_EXTERNAL CLASH_DNS_LOCAL CLASH_DNS_EXTERNAL BOX_INPUT_FILTER"
@@ -929,7 +1234,7 @@ ipv6_disabled_flag="${state_dir}/ipv6_disabled"
 ipv6_disabled_ifaces="${state_dir}/ipv6_disabled_ifaces"
 ipv6_filter_fwd_state="${state_dir}/ipv6_filter_fwd"
 
-sync_local_ips() {
+sync_local_ips_legacy() {
   ${SYS_IP} -4 a | awk '/inet/ {print $2}' | grep -vE "^127.0.0.1" | while read -r local_ipv4; do
     local added=false
     for table in mangle nat; do
@@ -949,6 +1254,93 @@ sync_local_ips() {
     fi
     [ "$added6" = true ] && log Info "已动态更新防回环地址 IPv6: $local_ipv6"
   done
+  return 0
+}
+
+sync_local_ips() {
+  if [ "${BOX_IPTABLES_LEGACY:-0}" = "1" ] || [ ! -x "$SYS_IPTABLES_RESTORE" ]; then
+    sync_local_ips_legacy
+    return $?
+  fi
+
+  if sync_local_ips_restore; then
+    return 0
+  fi
+
+  log Warn "批量同步本地地址失败，回退逐条模式."
+  sync_local_ips_legacy
+}
+
+sync_local_ips_restore() {
+  local v4_mangle=false v4_nat=false v6_mangle=false
+  local v4_file v6_file ip applied=0
+  sync_v4_addrs=()
+  sync_v6_addrs=()
+
+  for ip in $(${SYS_IP} -4 a 2>/dev/null | awk '/inet/ {print $2}' | grep -vE "^127.0.0.1"); do
+    sync_v4_addrs[${#sync_v4_addrs[@]}]="$ip"
+  done
+  for ip in $(${SYS_IP} -6 a 2>/dev/null | awk '/inet6/ {print $2}' | grep -vE "^fe80|^::1"); do
+    sync_v6_addrs[${#sync_v6_addrs[@]}]="$ip"
+  done
+
+  ${SYS_IPTABLES} -w 5 -t mangle -L LOCAL_IP_V4 -n >/dev/null 2>&1 && v4_mangle=true
+  ${SYS_IPTABLES} -w 5 -t nat -L LOCAL_IP_V4 -n >/dev/null 2>&1 && v4_nat=true
+  ${SYS_IP6TABLES} -w 5 -t mangle -L LOCAL_IP_V6 -n >/dev/null 2>&1 && v6_mangle=true
+
+  v4_file="${state_dir:-/dev/.surfing}/sync-local-v4.$$"
+  v6_file="${state_dir:-/dev/.surfing}/sync-local-v6.$$"
+
+  if [ "$v4_mangle" = "true" ] || [ "$v4_nat" = "true" ]; then
+    {
+      if [ "$v4_mangle" = "true" ]; then
+        echo '*mangle'
+        echo ':LOCAL_IP_V4 - [0:0]'
+        for ip in "${sync_v4_addrs[@]}"; do
+          echo "-A LOCAL_IP_V4 -d ${ip} -j ACCEPT"
+        done
+        echo 'COMMIT'
+      fi
+      if [ "$v4_nat" = "true" ]; then
+        echo '*nat'
+        echo ':LOCAL_IP_V4 - [0:0]'
+        for ip in "${sync_v4_addrs[@]}"; do
+          echo "-A LOCAL_IP_V4 -d ${ip} -j ACCEPT"
+        done
+        echo 'COMMIT'
+      fi
+    } > "$v4_file"
+
+    if ! ${SYS_IPTABLES_RESTORE} --noflush --wait < "$v4_file"; then
+      rm -f "$v4_file" "$v6_file"
+      return 1
+    fi
+    applied=1
+  fi
+
+  if [ "$v6_mangle" = "true" ]; then
+    {
+      echo '*mangle'
+      echo ':LOCAL_IP_V6 - [0:0]'
+      for ip in "${sync_v6_addrs[@]}"; do
+        echo "-A LOCAL_IP_V6 -d ${ip} -p udp ! --dport 53 -j ACCEPT"
+        echo "-A LOCAL_IP_V6 -d ${ip} ! -p udp -j ACCEPT"
+      done
+      echo 'COMMIT'
+    } > "$v6_file"
+
+    if ! ${SYS_IP6TABLES_RESTORE} --noflush --wait < "$v6_file"; then
+      rm -f "$v4_file" "$v6_file"
+      return 1
+    fi
+    applied=1
+  fi
+
+  rm -f "$v4_file" "$v6_file"
+
+  if [ "$applied" -eq 1 ]; then
+    log Info "防回环地址已同步 (IPv4: ${#sync_v4_addrs[@]}, IPv6: ${#sync_v6_addrs[@]})."
+  fi
   return 0
 }
 
@@ -1362,9 +1754,11 @@ case "$1" in
     iptables_phase building
     audit "enable-start pid=$$"
     log Info "iptables: 正在初始化 (PID: $$)."
-    destroy_all_rules
-
-    sleep 1
+    if surfing_rules_present; then
+        destroy_all_rules
+    else
+        log Info "未检测到残留规则，跳过清理."
+    fi
 
     if [ "${ipv6}" = "enable" ] ; then
         if ipv6_needs_restore; then
@@ -1479,7 +1873,6 @@ case "$1" in
     audit "disable-start pid=$$"
     log Warn "iptables: 正在执行全局卸载复位."
     destroy_all_rules
-    sleep 1
 
     if ipv6_needs_restore; then
       enable_ipv6
