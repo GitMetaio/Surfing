@@ -52,8 +52,8 @@ start_lock() {
             rm -rf "${start_lockdir}" 2>/dev/null
             continue
         fi
-        [ "$waited" -ge 15 ] && return 1
-        sleep 1
+        [ "$waited" -ge 150 ] && return 1
+        sleep 0.1
         waited=$((waited + 1))
     done
     echo $$ > "${start_lockdir}/pid" 2>/dev/null
@@ -108,7 +108,7 @@ start_bin() {
 
 wait_bin_listen() {
     local wait_count=0
-    local max_wait=3
+    local max_wait="${1:-50}"
 
     while [ "${wait_count}" -lt "${max_wait}" ]; do
         bin_pid=$(get_bin_pid)
@@ -118,7 +118,7 @@ wait_bin_listen() {
                 return 0
             fi
         fi
-        sleep 1
+        sleep 0.1
         wait_count=$((wait_count + 1))
     done
 
@@ -206,13 +206,38 @@ start_service() {
 }
 
 stop_service() {
-    if display_bin_status; then
-        log Warn "正在下发 SIGTERM 终止 ${bin_name} 进程."
-        kill "$(cat "${pid_file}")" 2>/dev/null || killall "${bin_name}"
-        sleep 1
-        display_bin_status
+    local pid waited=0
+    pid=$(get_bin_pid)
+
+    if [ -z "$pid" ]; then
+        log Warn "进程确认: ${bin_name} 服务当前已处于停止状态."
+        rm -f "${pid_file}" >/dev/null 2>&1
+        return 0
     fi
+
+    log Warn "正在下发 SIGTERM 终止 ${bin_name} 进程 (PID: ${pid})."
+    kill "$pid" 2>/dev/null || killall "${bin_name}" 2>/dev/null
+
+    while [ -n "$(get_bin_pid)" ] && [ "$waited" -lt 20 ]; do
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+
+    if [ -n "$(get_bin_pid)" ]; then
+        log Warn "${bin_name} 未在 2 秒内退出，发送 SIGKILL."
+        kill -9 "$pid" 2>/dev/null
+        sleep 0.2
+    fi
+
     rm -f "${pid_file}" >/dev/null 2>&1
+
+    if [ -n "$(get_bin_pid)" ]; then
+        log Error "${bin_name} 进程仍在运行，停止失败."
+        return 1
+    fi
+
+    log Info "${bin_name} 服务已停止."
+    return 0
 }
 
 case "$1" in
@@ -242,24 +267,21 @@ case "$1" in
         fi
 
         uptime_sec=$(cut -d. -f1 /proc/uptime)
-        [ "${uptime_sec%.*}" -lt 180 ] && log Info "检测到系统冷启动，正在同步运行环境." && sleep 5
-        if ! wait_bin_listen; then
-            exit 1
+        if [ "${uptime_sec%.*}" -lt 180 ]; then
+            log Info "检测到系统冷启动，等待核心就绪."
+            wait_bin_listen 100 || exit 1
+        else
+            wait_bin_listen 50 || exit 1
         fi
         ;;
     stop)
-        stop_service
+        stop_service || exit 1
         "${scripts_dir}/box.iptables" tun_forward_disable
-        if [ -n "$(get_bin_pid)" ]; then
-            log Error "${bin_name} 进程仍在运行，停止失败."
-            exit 1
-        fi
         exit 0
         ;;
     restart)
         log Warn "正在执行服务热重启操作."
-        $0 stop
-        sleep 2
+        $0 stop || exit 1
         $0 start
         ;;
     status)
