@@ -1448,6 +1448,12 @@ bypass_disable() {
 
 ipv6_refresh() {
   [ -n "$(pidof "${bin_name}")" ] || return 0
+  if [ "${ipv6}" != "disable" ] &&
+     [ ! -f "${ipv6_disabled_flag}" ] &&
+     [ ! -s "${ipv6_disabled_ifaces}" ] &&
+     [ ! -s "${ipv6_filter_fwd_state}" ]; then
+    return 0
+  fi
   if [ "${ipv6}" = "disable" ]; then
     disable_ipv6
     echo 1 > "${ipv6_disabled_flag}"

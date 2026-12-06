@@ -34,8 +34,16 @@ STATE_DIR="${state_dir}"
 LINKCLEAR_LOCK="${STATE_DIR}/linkclear.lock"
 BOOT_STABLE_FLAG="${STATE_DIR}/boot_stable.flag"
 RULES_LOCK="${STATE_DIR}/rules_add.lock"
+ADDR_SIG_FILE="${STATE_DIR}/net.addr.sig"
 
 uptime_sec=$(awk '{print int($1)}' /proc/uptime)
+
+addr_signature() {
+    {
+        /system/bin/ip -4 a 2>/dev/null | awk '/inet/ {print $2}'
+        /system/bin/ip -6 a 2>/dev/null | awk '/inet6/ {print $2}'
+    } | sort | busybox md5sum | busybox awk '{print $1}'
+}
 
 clear_links() {
     [ ! -f "$BOOT_STABLE_FLAG" ] && return
@@ -65,13 +73,22 @@ rules_add() {
     fi
     echo "$now_ts" > "$RULES_LOCK"
 
-    "${BOX_IPTABLES}" sync-local-ips >> "${RUN_LOG}" 2>> "${ERR_LOG}"
+    local sig
+    sig=$(addr_signature)
+    if [ -n "$sig" ] && [ -f "$ADDR_SIG_FILE" ] &&
+       [ "$sig" = "$(cat "$ADDR_SIG_FILE" 2>/dev/null)" ]; then
+        clear_links
+        return 0
+    fi
+
+    if "${BOX_IPTABLES}" sync-local-ips >> "${RUN_LOG}" 2>> "${ERR_LOG}"; then
+        [ -n "$sig" ] && printf '%s\n' "$sig" > "$ADDR_SIG_FILE" 2>/dev/null
+    fi
     clear_links
 }
 
 [ "$events" = "w" ] && {
     rules_add
-    sleep 1
     bin_pid=$(pidof "${bin_name}")
     if [ -n "${bin_pid}" ]; then
         "${BOX_IPTABLES}" ipv6-refresh >> "${RUN_LOG}" 2>> "${ERR_LOG}"
