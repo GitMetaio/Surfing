@@ -225,7 +225,14 @@ Android user group IDs:
 > Long press the home icon to toggle **Gold Privilege**
 
 - Preview
-  ![App Interface](folder/SurfingTilePreview.png)
+
+<p align="center">
+  <img src="folder/preview/preview-1.png" width="300" alt="SurfingTile screen 1">
+  <img src="folder/preview/preview-2.png" width="300" alt="SurfingTile screen 2">
+  <br>
+  <img src="folder/preview/preview-3.png" width="300" alt="SurfingTile screen 3">
+  <img src="folder/preview/preview-4.png" width="300" alt="SurfingTile screen 4">
+</p>
 
 </details>
 

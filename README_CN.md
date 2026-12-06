@@ -216,7 +216,14 @@
 > 通过长按首页图标 开启/关闭 **金牌特权**
 
 - 预览
-  ![程序界面](folder/SurfingTilePreviewImage.png)
+
+<p align="center">
+  <img src="folder/preview/preview-1.png" width="300" alt="SurfingTile 界面 1">
+  <img src="folder/preview/preview-2.png" width="300" alt="SurfingTile 界面 2">
+  <br>
+  <img src="folder/preview/preview-3.png" width="300" alt="SurfingTile 界面 3">
+  <img src="folder/preview/preview-4.png" width="300" alt="SurfingTile 界面 4">
+</p>
 
 </details>
 
