@@ -1,3 +1,36 @@
+# v7.10.0
+
+### Perf
+* Transparent proxy rules are now applied in one batch, so the module no longer starts a separate process for every rule.
+* A lightweight gate now sits at the front of each TPROXY chain. The `arm` and `disarm` commands only toggle this gate, so pausing and resuming the proxy no longer rebuilds the whole chain.
+* Service startup and stop now check readiness every 100 ms. The fixed waits during cold boot and restart have been removed.
+* Network events compare the address fingerprint first and skip the local address chain rebuild when nothing has changed.
+
+### Robust
+* The rule lifecycle now has a build lock, phase markers, rollback on failure, and audit logging.
+* `enable` and `disable` are now idempotent, and new maintenance commands cover check, repair, local address sync, and IPv6 refresh.
+* Service and rule operations now share `service.lock`, so inotify, the app, and manual commands no longer race each other.
+* Inotify watchers have been consolidated, and missing watcher processes are recreated automatically.
+* Runtime state now lives in `/dev/.surfing` instead of `/dev/tmp`.
+* The service scripts now restart themselves under mksh before loading `box.config`, so BusyBox ash no longer fails on array syntax.
+
+### New
+* `enable_ap_proxy` and `ap_bypass_dns` now control whether hotspot, USB, and Ethernet clients use the proxy and which DNS they receive.
+* `ipv6_disable_exclude` keeps IMS and VoLTE interfaces out of IPv6 shutdown.
+
+### Fixes
+* IPv6 traffic no longer leaks when IPv6 is disabled.
+* IPv6 RA state is restored correctly after IPv6 is enabled again.
+* Tailscale CGNAT addresses are no longer treated as LAN addresses. The `100.0.0.0/8` range is now split into two parts.
+* Startup and stop no longer race, and leftover processes are cleaned up.
+
+### 📱 Bundled App
+* SurfingTile v7.3.0
+* The app now has per item config override shortcuts, a save action for subscriptions, an entry for the configuration documentation, and About page links for copyright and agreement.
+* Config, subscription, and network filter saves now take a backup before writing.
+* This update also fixes custom DPI dark theme issues, WiFi BSSID detection, network filter refresh, and app filter search.
+* [Full app changelog](https://raw.githubusercontent.com/GitMetaio/Surfing/refs/heads/main/app/version/com.github.surfing/release.json)
+
 # v7.9.0
 ### 🌐 New: Block by App (UID)
 - Adds `box.block` and a list file `block.list`: traffic is rejected by UID on the `filter OUTPUT` chain — TCP gets an RST, everything else gets ICMP / ICMPv6 unreachable
