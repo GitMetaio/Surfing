@@ -39,7 +39,7 @@ log() {
 audit_log="${run_path}/iptables.log"
 audit() {
     [ -n "${run_path}" ] || return 0
-    mkdir -p "${run_path}" 2>/dev/null
+    /system/bin/mkdir -p "${run_path}" 2>/dev/null
     printf '[%s] [%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S %Z')" "$$" "$*" >> "${audit_log}" 2>/dev/null
 }
 
@@ -1268,7 +1268,7 @@ destroy_all_rules() {
 state_dir="${state_dir:-/dev/.surfing}"
 iptables_gate_file="${state_dir}/iptables.gate"
 module_dir="/data/adb/modules/Surfing"
-mkdir -p "${state_dir}" "${run_path}" 2>/dev/null
+/system/bin/mkdir -p "${state_dir}" "${run_path}" 2>/dev/null
 chmod 700 "${state_dir}" 2>/dev/null
 [ -w "${state_dir}" ] || log Warn "状态目录不可写: ${state_dir}"
 

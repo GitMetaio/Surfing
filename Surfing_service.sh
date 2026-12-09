@@ -29,7 +29,7 @@ HOSTS_PATH="/data/adb/box_bll/clash/etc"
 HOSTS_FILE="${HOSTS_PATH}/hosts"
 SYSTEM_HOSTS="/system/etc/hosts"
 
-mkdir -p "$HOSTS_PATH" "$state_dir"
+/system/bin/mkdir -p "$HOSTS_PATH" "$state_dir"
 chmod 700 "$state_dir" 2>/dev/null
 [ -w "$state_dir" ] || echo "状态目录不可写: $state_dir" >&2
 

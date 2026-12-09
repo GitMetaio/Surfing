@@ -12,7 +12,7 @@ export TZ=Asia/Shanghai
 RUN_LOG="${run_path}/run.log"
 ERR_LOG="${run_path}/run_error.log"
 
-mkdir -p "${run_path}"
+/system/bin/mkdir -p "${run_path}"
 
 log() {
     local now=$(date +"[%Y-%m-%d %H:%M:%S %Z]")
@@ -26,7 +26,7 @@ BOX_IPTABLES="${scripts_dir}/box.iptables"
 module_dir="/data/adb/modules/Surfing"
 
 state_dir="${state_dir:-/dev/.surfing}"
-mkdir -p "${state_dir}" 2>/dev/null
+/system/bin/mkdir -p "${state_dir}" 2>/dev/null
 chmod 700 "${state_dir}" 2>/dev/null
 [ -w "${state_dir}" ] || log Warn "状态目录不可写: ${state_dir}"
 

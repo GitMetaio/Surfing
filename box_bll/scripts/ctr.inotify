@@ -31,7 +31,7 @@ variab_dir="${state_dir}"
 last_check_file="${variab_dir}/last_check_time"
 last_wifi_state_file="${variab_dir}/last_wifi_state"
 
-mkdir -p "${state_dir}" "${run_path}" 2>/dev/null
+/system/bin/mkdir -p "${state_dir}" "${run_path}" 2>/dev/null
 chmod 700 "${state_dir}" 2>/dev/null
 [ -w "${state_dir}" ] || echo "状态目录不可写: ${state_dir}" >> "${ERR_LOG}" 2>/dev/null
 

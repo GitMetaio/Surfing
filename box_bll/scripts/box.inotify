@@ -14,7 +14,7 @@ export TZ=Asia/Shanghai
 RUN_LOG="${run_path}/run.log"
 ERR_LOG="${run_path}/run_error.log"
 
-mkdir -p "${run_path}"
+/system/bin/mkdir -p "${run_path}"
 
 log() {
     local now=$(date +"[%Y-%m-%d %H:%M:%S %Z]")
@@ -24,7 +24,7 @@ log() {
 }
 
 state_dir="${state_dir:-/dev/.surfing}"
-mkdir -p "${state_dir}" 2>/dev/null
+/system/bin/mkdir -p "${state_dir}" 2>/dev/null
 chmod 700 "${state_dir}" 2>/dev/null
 [ -w "${state_dir}" ] || log Warn "状态目录不可写: ${state_dir}"
 
@@ -145,7 +145,7 @@ ensure_inotifyd() {
 }
 
 handle_inotify_event() {
-    [ ! -d "$HOSTS_PATH" ] && mkdir -p "$HOSTS_PATH"
+    [ ! -d "$HOSTS_PATH" ] && /system/bin/mkdir -p "$HOSTS_PATH"
     ensure_inotifyd "$MODULE_DIR"
     ensure_inotifyd "$HOSTS_PATH"
 }

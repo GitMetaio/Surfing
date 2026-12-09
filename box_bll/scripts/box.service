@@ -11,9 +11,9 @@ scripts_dir=$(dirname "${scripts}")
 . "${scripts_dir}/box.config"
 
 state_dir="${state_dir:-/dev/.surfing}"
-mkdir -p "${state_dir}" "${run_path}" 2>/dev/null
+/system/bin/mkdir -p "${state_dir}" "${run_path}" 2>/dev/null
 {
-    mkdir -p "${box_path}/${bin_name}/log"
+    /system/bin/mkdir -p "${box_path}/${bin_name}/log"
     find "${box_path}" -mtime +3 -type f -name "*.log" -exec rm -f {} +
 } >/dev/null 2>&1
 
