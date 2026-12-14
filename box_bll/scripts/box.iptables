@@ -1873,10 +1873,10 @@ case "$1" in
     iptables_lock 5 || { audit "gate-skip-busy $1 pid=$$"; exit 75; }
     ;;
   sync-local-ips|ipv6-refresh)
-    iptables_lock 0 || { audit "skip-busy $1 pid=$$"; exit 75; }
+    iptables_lock 5 || { log Warn "iptables: 规则锁等待超时，跳过 $1 (PID: $$)."; audit "skip-busy $1 pid=$$"; exit 75; }
     ;;
   bypass-enable|bypass-disable)
-    iptables_lock 0 || { log Warn "iptables: 规则构建中，跳过 $1 (PID: $$)."; exit 75; }
+    iptables_lock 5 || { log Warn "iptables: 规则锁等待超时，跳过 $1 (PID: $$)."; exit 75; }
     ;;
 esac
 
