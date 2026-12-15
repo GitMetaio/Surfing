@@ -190,7 +190,7 @@ log_current_config() {
 bssid=$(get_current_bssid)
 ssid=$(get_current_ssid)
 current_ip=$(get_current_ip)
-if [ "$bssid" != "unknown" ]; then
+if [ "$bssid" != "unknown" ] || [ "$ssid" != "unknown" ]; then
     wifi_status="wifi"
 else
     wifi_status="not_wifi"
