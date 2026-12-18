@@ -5,7 +5,9 @@ if [ "${SURFING_SERVICE_SHELL:-}" != "mksh" ]; then
     exec /system/bin/sh "$0" "$@"
 fi
 
-[ -f /dev/.surf_svc_boot ] && exit 0
+if [ "${1:-}" != "--now" ] && [ -f /dev/.surf_svc_boot ]; then
+    exit 0
+fi
 : > /dev/.surf_svc_boot
 
 export PATH="/data/adb/box_bll/bin:$PATH"

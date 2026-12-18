@@ -4,6 +4,7 @@ SKIPUNZIP=1
 ASH_STANDALONE=1
 MIN_KSU_VER=10670; KSU_DIR_VER=10683
 LANG_EN=false
+TEMP_ROOT_MODE=false
 
 CURRENT_MODULES_DIR="/data/adb/modules"
 magisk -v | grep -q lite && abort "Error: Magisk Lite is no longer supported. Please use standard Magisk / KernelSU / APatch"
@@ -60,6 +61,21 @@ choose_language() {
   else
     LANG_EN=true
     ui_print "Selected: English"
+  fi
+  ui_print " "
+}
+
+choose_temp_root_mode() {
+  print_lang "当前是否为临时 Root 环境？" "Is this a temporary Root environment?"
+  print_lang "音量上键: 是 (立即在当前会话启动)" "Volume Up: Yes (start immediately in this session)"
+  print_lang "音量下键: 否 (标准安装 重启后生效)" "Volume Down: No (standard install, requires reboot)"
+  print_lang "请等待输入 (10s)..." "Waiting for input (10s)..."
+  if choose_volume_key; then
+    TEMP_ROOT_MODE=true
+    print_lang "已选择: 临时 Root 模式" "Selected: temporary Root mode"
+  else
+    TEMP_ROOT_MODE=false
+    print_lang "已选择: 标准安装模式" "Selected: standard install mode"
   fi
   ui_print " "
 }
@@ -198,6 +214,10 @@ remove_old_surfingtile() {
 
 choose_language
 
+if [ ! -d "$BOX_BLL_PATH" ]; then
+  choose_temp_root_mode
+fi
+
 sync_version_from_module_prop
     if [ -d "$BOX_BLL_PATH" ]; then
       print_lang "正在更新模块..." "Updating module..."
@@ -287,5 +307,21 @@ set_perm "$service_dir/Surfing_service.sh" 0 0 0700
 
 rm -f "$BOX_BLL_PATH/scripts/start.sh"
 chmod ugo+x "$BOX_BLL_PATH/scripts/"*
+
+if [ "$TEMP_ROOT_MODE" = "true" ]; then
+  case "$MODPATH" in
+    "$SURFING_PATH"|"$SURFING_PATH"/*) ;;
+    *)
+      /system/bin/rm -rf "$SURFING_PATH"
+      /system/bin/mkdir -p "$SURFING_PATH"
+      "$BIN_PATH/busybox" cp -a "$MODPATH/." "$SURFING_PATH/"
+      /system/bin/rm -f "$SURFING_PATH/customize.sh"
+      ;;
+  esac
+  set_perm_recursive "$SURFING_PATH" 0 0 0755 0644
+  print_lang "临时 Root 模式: 正在当前会话启动服务..." "Temporary Root mode: starting service in current session..."
+  "$BIN_PATH/setsid" /system/bin/sh "$service_dir/Surfing_service.sh" --now >/dev/null 2>&1 &
+  sleep 1
+fi
 
 rm -f customize.sh
