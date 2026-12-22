@@ -190,6 +190,15 @@ log_current_config() {
 bssid=$(get_current_bssid)
 ssid=$(get_current_ssid)
 current_ip=$(get_current_ip)
+for _retry in 1 2; do
+    if [ "$bssid" != "unknown" ] && [ "$ssid" != "unknown" ]; then
+        break
+    fi
+    sleep 0.5
+    bssid=$(get_current_bssid)
+    ssid=$(get_current_ssid)
+    current_ip=$(get_current_ip)
+done
 if [ "$bssid" != "unknown" ] || [ "$ssid" != "unknown" ]; then
     wifi_status="wifi"
 else
@@ -209,10 +218,6 @@ bypass_rules_present() {
 }
 
 bypass_stop_service() {
-    [ "$from_iptables" = "1" ] && {
-        log_msg "[DEBUG] Rules just applied; skip service stop."
-        return 0
-    }
     if [ -f "${variab_dir}/wifi_bypassed" ] && [ -z "$(pidof "${bin_name}")" ]; then
         return 0
     fi
@@ -235,6 +240,11 @@ bypass_stop_service() {
     service_unlock
     log_msg "[ERROR] Failed to disarm proxy rules; bypass stop incomplete."
     return 1
+}
+
+schedule_wifi_recheck() {
+    [ "$enable_network_service_control" = "true" ] || return 0
+    setsid /system/bin/sh -c 'sleep 3; BOX_IPTABLES_ACTIVE=0 /system/bin/sh "$0" w force' "${scripts_dir}/ctr.inotify" >/dev/null 2>&1 &
 }
 
 bypass_resume_service() {
@@ -263,6 +273,7 @@ bypass_resume_service() {
         rm -f "${variab_dir}/wifi_bypassed"
         log_msg "[INFO] Proxy rules resumed."
         service_unlock
+        schedule_wifi_recheck
         return 0
     fi
     "${BOX_IPTABLES}" enable >> "${RUN_LOG}" 2>> "${ERR_LOG}"
@@ -271,6 +282,7 @@ bypass_resume_service() {
         rm -f "${variab_dir}/wifi_bypassed"
         log_msg "[INFO] Proxy rules resumed."
         service_unlock
+        schedule_wifi_recheck
         return 0
     fi
     service_unlock
