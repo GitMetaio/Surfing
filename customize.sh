@@ -30,7 +30,7 @@ SURFING_TILE_ZIP="$MODPATH/SurfingTile.zip"
 
 init_busybox_toolchain() { chmod 755 "$BIN_PATH/busybox" && (cd "$BIN_PATH" && find . -type l -delete && ./busybox --install -s . && /system/bin/rm -f mkdir); }
 
-run_watch() { nohup inotifyd "${SCRIPTS_PATH}/$1" "$2" >/dev/null 2>&1 & }
+run_watch() { "$BIN_PATH/setsid" "$BIN_PATH/inotifyd" "${SCRIPTS_PATH}/$1" "$2" >/dev/null 2>&1 & }
 
 print_lang() { [ "$LANG_EN" = true ] && ui_print "$2" || ui_print "$1"; }
 

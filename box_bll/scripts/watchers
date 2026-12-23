@@ -1,0 +1,103 @@
+#!/system/bin/sh
+
+export PATH="/data/adb/box_bll/bin:$PATH"
+
+watchers_scripts_dir=$(dirname "$(realpath "$0")")
+watchers_bin_dir=$(cd "${watchers_scripts_dir}/../bin" 2>/dev/null && pwd)
+[ -n "$watchers_bin_dir" ] || watchers_bin_dir="${watchers_scripts_dir}/../bin"
+
+watcher_list() {
+    printf '%s\n' \
+        'box.inotify|/data/adb/modules/Surfing' \
+        'box.inotify|/data/adb/box_bll/clash/etc' \
+        'net.inotify|/data/misc/net' \
+        'ctr.inotify|/data/misc/net/rt_tables'
+}
+
+watcher_pattern() {
+    printf 'inotifyd %s/%s %s' "$watchers_scripts_dir" "$1" "$2"
+}
+
+watcher_pids() {
+    pgrep -f "$(watcher_pattern "$1" "$2")" 2>/dev/null
+}
+
+watcher_running() {
+    [ -n "$(watcher_pids "$1" "$2")" ]
+}
+
+watcher_start() {
+    local script="$1" target="$2"
+    [ -e "$target" ] || return 1
+    watcher_running "$script" "$target" && return 0
+    "${watchers_bin_dir}/setsid" "${watchers_bin_dir}/inotifyd" \
+        "${watchers_scripts_dir}/${script}" "$target" >/dev/null 2>&1 &
+}
+
+watcher_stop() {
+    local script="$1" target="$2" pids pid
+    pids=$(watcher_pids "$script" "$target")
+    [ -n "$pids" ] || return 0
+    for pid in $pids; do
+        kill "$pid" 2>/dev/null
+    done
+    sleep 0.2
+    pids=$(watcher_pids "$script" "$target")
+    for pid in $pids; do
+        kill -9 "$pid" 2>/dev/null
+    done
+}
+
+watcher_start_all() {
+    local script target
+    watcher_list | while IFS='|' read -r script target; do
+        watcher_start "$script" "$target"
+    done
+}
+
+watcher_stop_all() {
+    local script target
+    watcher_list | while IFS='|' read -r script target; do
+        watcher_stop "$script" "$target"
+    done
+}
+
+watcher_status() {
+    local script target pids
+    watcher_list | while IFS='|' read -r script target; do
+        pids=$(watcher_pids "$script" "$target" | tr '\n' ' ')
+        pids=${pids% }
+        if [ -n "$pids" ]; then
+            printf '[running] %s %s (pid %s)\n' "$script" "$target" "$pids"
+        else
+            printf '[stopped] %s %s\n' "$script" "$target"
+        fi
+    done
+}
+
+if [ "${WATCHERS_LIB_ONLY:-0}" != "1" ]; then
+    case "$1" in
+        start)
+            watcher_start_all
+            watcher_status
+            ;;
+        stop)
+            watcher_stop_all
+            watcher_status
+            ;;
+        restart)
+            watcher_stop_all
+            sleep 0.3
+            watcher_start_all
+            watcher_status
+            ;;
+        status)
+            watcher_status
+            ;;
+        *)
+            echo "Usage: $0 {start|stop|restart|status}"
+            exit 1
+            ;;
+    esac
+    exit 0
+fi

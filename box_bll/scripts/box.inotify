@@ -8,6 +8,10 @@ MONITOR_FILE=$3
 SCRIPTS=$(realpath "$0")
 SCRIPTS_DIR=$(dirname "${SCRIPTS}")
 
+WATCHERS_LIB_ONLY=1
+. "${SCRIPTS_DIR}/watchers"
+unset WATCHERS_LIB_ONLY
+
 . "${SCRIPTS_DIR}/box.config"
 
 export TZ=Asia/Shanghai
@@ -132,21 +136,21 @@ handle_hosts_event() {
 handle_hosts_event
 
 ensure_inotifyd() {
-    local target="$1"
-    if ! pgrep -f "inotifyd $INOTIFY_SCRIPT $target" > /dev/null; then
-        log Warn "监听中断，执行自愈重建: ${target}"
-        pkill -9 -f "inotifyd $INOTIFY_SCRIPT $target" >/dev/null 2>&1
-        sleep 1
-        nohup inotifyd "$INOTIFY_SCRIPT" "$target" >/dev/null 2>&1 &
-        if [ $? -eq 0 ]; then
-            log Info "守护进程已在后台重建运行."
-        fi
+    local script="$1" target="$2"
+    [ -e "$target" ] || return 0
+    watcher_running "$script" "$target" && return 0
+    log Warn "监听中断，执行自愈重建: ${target}"
+    pkill -9 -f "$(watcher_pattern "$script" "$target")" >/dev/null 2>&1
+    sleep 1
+    if watcher_start "$script" "$target"; then
+        log Info "守护进程已在后台重建运行."
     fi
 }
 
 handle_inotify_event() {
     [ ! -d "$HOSTS_PATH" ] && /system/bin/mkdir -p "$HOSTS_PATH"
-    ensure_inotifyd "$MODULE_DIR"
-    ensure_inotifyd "$HOSTS_PATH"
+    watcher_list | while IFS='|' read -r script target; do
+        ensure_inotifyd "$script" "$target"
+    done
 }
 handle_inotify_event
