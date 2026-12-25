@@ -260,7 +260,7 @@ Full reference and state files: [Operations documentation (Chinese)](docs/contro
 | Full rebuild | `box.iptables enable` | Builds rules and self-checks |
 | Full cleanup | `box.iptables disable` | Removes rules, gates and state |
 | Check | `box.iptables check` | Full rule check |
-| Fast check | `box.iptables check-fast` | Checks phase and gate only |
+| Fast check | `box.iptables check-fast` | Checks phase, gate, and rule structure |
 | Repair | `box.iptables repair` | Repairs after a failed check |
 
 > **Note**: `box.service stop` only stops the core

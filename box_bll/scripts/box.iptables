@@ -1820,6 +1820,7 @@ finish_enable() {
       rm -f "$iptables_gate_file" 2>/dev/null
     fi
     echo 0 > "${state_dir}/iptables.repair_cnt"
+    echo 0 > "${state_dir}/iptables.repair_ts"
     iptables_phase ready
     audit "ready method=${method} pid=$$"
     return 0
@@ -2095,12 +2096,21 @@ case "$1" in
     ;;
 
   check-fast)
-    [ "$(phase_value)" = "ready" ] || exit 1
+    current_phase=$(phase_value)
+    if [ "$current_phase" != "ready" ]; then
+      log Error "规则自检失败: phase=${current_phase:-unknown}"
+      exit 1
+    fi
     if gate_lists_ready; then
       expected=$(cat "$iptables_gate_file" 2>/dev/null)
-      [ -n "$expected" ] || exit 1
-      gate_check "$expected"
-      exit $?
+      if [ -z "$expected" ]; then
+        log Error "规则自检失败: gate 状态文件缺失"
+        exit 1
+      fi
+      if ! gate_check "$expected"; then
+        log Error "规则自检失败: gate 状态异常 (expected=${expected})"
+        exit 1
+      fi
     fi
     check_rules "$(effective_method)"
     exit $?
@@ -2146,6 +2156,7 @@ case "$1" in
         rm -f "$iptables_gate_file" 2>/dev/null
       fi
       echo 0 > "${state_dir}/iptables.repair_cnt"
+      echo 0 > "${state_dir}/iptables.repair_ts"
       iptables_phase ready
       rm -rf "${repair_lockdir}" 2>/dev/null
       audit "repair-already-ready pid=$$"

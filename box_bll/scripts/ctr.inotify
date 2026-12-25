@@ -490,10 +490,13 @@ maybe_repair_rules() {
         return 0
     fi
     [ -n "$(pidof "${bin_name}")" ] || return 0
-    local phase
+    local phase check_out
     phase=$(cat "${state_dir}/iptables.phase" 2>/dev/null)
     if [ "$phase" = "ready" ]; then
-        "${BOX_IPTABLES}" check-fast >/dev/null 2>&1 && return 0
+        if check_out=$("${BOX_IPTABLES}" check-fast 2>&1); then
+            return 0
+        fi
+        [ -n "$check_out" ] && printf '%s\n' "$check_out" >> "${RUN_LOG}"
     fi
     "${BOX_IPTABLES}" repair >> "${RUN_LOG}" 2>> "${ERR_LOG}" &
 }

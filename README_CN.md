@@ -251,7 +251,7 @@ Surfing 的控制分为模块总开关、服务进程、iptables 规则和网络
 | 完整重建规则 | `box.iptables enable` | 构建并自检 |
 | 完整清理规则 | `box.iptables disable` | 清理规则、gate 和状态 |
 | 检查规则 | `box.iptables check` | 完整规则检查 |
-| 快速检查 | `box.iptables check-fast` | 检查 phase 和 gate |
+| 快速检查 | `box.iptables check-fast` | 检查 phase、gate 和规则结构 |
 | 自动修复 | `box.iptables repair` | 检查失败后修复 |
 
 > **注意**：`box.service stop` 只停止核心，不清理规则

@@ -20,7 +20,7 @@
 | 完整重建规则 | `box.iptables enable` | 先清理再重建 |
 | 完整清理规则 | `box.iptables disable` | 是 |
 | 检查规则 | `box.iptables check` | 否 |
-| 轻量检查 | `box.iptables check-fast` | 否 |
+| 快速结构检查 | `box.iptables check-fast` | 否 |
 | 自动修复 | `box.iptables repair` | 失败时可能重建 |
 
 > 下文 `box.service`、`box.iptables`、`box.block` 均指 `/data/adb/box_bll/scripts/` 下的脚本
@@ -145,7 +145,7 @@ arm/disarm     = 只切换门控，保留常驻链
 | 命令 | 语义 |
 |---|---|
 | `box.iptables check` | 完整检查链、钩子、TPROXY、标记、DNS、INPUT |
-| `box.iptables check-fast` | 检查 phase 和 gate，无 gate 时回退完整检查 |
+| `box.iptables check-fast` | 检查 phase、gate，并执行完整钩子、ip rule 与路由结构检查 |
 | `box.iptables check-clean` | 检查规则是否已经清理干净 |
 | `box.iptables repair` | 完整检查失败后修复，带冷却和次数限制 |
 
