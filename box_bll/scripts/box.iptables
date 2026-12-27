@@ -59,8 +59,16 @@ optimize_kernel() {
   echo 1 > /proc/sys/net/ipv4/conf/all/route_localnet
   echo 1 > /proc/sys/net/ipv4/conf/default/route_localnet
 
-  settings put global tether_offload_disabled 1 >/dev/null 2>&1
-  device_config put connectivity override_tether_enable_bpf_offload false >/dev/null 2>&1
+  case "${tether_offload:-0}" in
+    1)
+      settings put global tether_offload_disabled 0 >/dev/null 2>&1
+      device_config put connectivity override_tether_enable_bpf_offload true >/dev/null 2>&1
+      ;;
+    *)
+      settings put global tether_offload_disabled 1 >/dev/null 2>&1
+      device_config put connectivity override_tether_enable_bpf_offload false >/dev/null 2>&1
+      ;;
+  esac
 
   if [ -f "$file_timeout" ]; then
     sysctl -w net.netfilter.nf_conntrack_udp_timeout=30 >/dev/null 2>&1 || echo 30 > "$file_timeout" 2>/dev/null
