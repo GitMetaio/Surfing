@@ -11,6 +11,7 @@ scripts=$(realpath "$0")
 scripts_dir=$(dirname "${scripts}")
 
 . "${scripts_dir}/box.config"
+[ -n "${fake_ip_range6:-}" ] || fake_ip_range6="fdfe:dcba:9876::/64"
 
 mark_id="16777216/16777216"
 table_id="2024"
@@ -58,7 +59,8 @@ optimize_kernel() {
   echo 1 > /proc/sys/net/ipv4/conf/all/route_localnet
   echo 1 > /proc/sys/net/ipv4/conf/default/route_localnet
 
-  settings put global tether_offload_disabled 0 >/dev/null 2>&1
+  settings put global tether_offload_disabled 1 >/dev/null 2>&1
+  device_config put connectivity override_tether_enable_bpf_offload false >/dev/null 2>&1
 
   if [ -f "$file_timeout" ]; then
     sysctl -w net.netfilter.nf_conntrack_udp_timeout=30 >/dev/null 2>&1 || echo 30 > "$file_timeout" 2>/dev/null
@@ -284,6 +286,15 @@ start_tproxy_legacy() {
 
   if [ "${iptables}" = "${SYS_IP6TABLES} -w 100" ]; then
     ${iptables} -t mangle -A BOX_EXTERNAL -s fe80::/10 -j RETURN
+    ${iptables} -t mangle -A BOX_EXTERNAL -d "${fake_ip_range6}" -m comment --comment SURF_FAKE6
+    ${iptables} -t mangle -A BOX_EXTERNAL -d "${fake_ip_range6}" -p tcp -i lo -j TPROXY --on-port "${tproxy_port}" --tproxy-mark "${mark_id}"
+    ${iptables} -t mangle -A BOX_EXTERNAL -d "${fake_ip_range6}" -p udp -i lo -j TPROXY --on-port "${tproxy_port}" --tproxy-mark "${mark_id}"
+    if [ "${#ap_list[@]}" -ne 0 ] && [ "${enable_ap_proxy:-true}" = "true" ]; then
+      for ap in "${ap_list[@]}" ; do
+        ${iptables} -t mangle -A BOX_EXTERNAL -d "${fake_ip_range6}" -p tcp -i "${ap}" -j TPROXY --on-port "${tproxy_port}" --tproxy-mark "${mark_id}"
+        ${iptables} -t mangle -A BOX_EXTERNAL -d "${fake_ip_range6}" -p udp -i "${ap}" -j TPROXY --on-port "${tproxy_port}" --tproxy-mark "${mark_id}"
+      done
+    fi
     for subnet6 in "${intranet6[@]}" ; do
       ${iptables} -t mangle -A BOX_EXTERNAL -d "${subnet6}" -p udp ! --dport 53 -j RETURN
       ${iptables} -t mangle -A BOX_EXTERNAL -d "${subnet6}" ! -p udp -j RETURN
@@ -320,6 +331,14 @@ start_tproxy_legacy() {
   ${iptables} -t mangle -N BOX_LOCAL
   ${iptables} -t mangle -F BOX_LOCAL
 
+  if [ "${proxy_mode}" = "blacklist" ] && [ "${#uid_list[@]}" -ne 0 ]; then
+    ${iptables} -t mangle -N BOX_BYPASS 2>/dev/null
+    ${iptables} -t mangle -F BOX_BYPASS
+    for appid in "${uid_list[@]}" ; do
+      ${iptables} -t mangle -A BOX_BYPASS -m owner --uid-owner "${appid}" -j ACCEPT
+    done
+  fi
+
   if [ "${#ignore_out_list[@]}" -ne 0 ]; then
     for ignore in "${ignore_out_list[@]}" ; do
       ${iptables} -t mangle -A BOX_LOCAL -o "${ignore}" -j RETURN
@@ -329,6 +348,36 @@ start_tproxy_legacy() {
 
   if [ "${iptables}" = "${SYS_IP6TABLES} -w 100" ]; then
     ${iptables} -t mangle -A BOX_LOCAL -s fe80::/10 -j RETURN
+    ${iptables} -t mangle -A BOX_LOCAL -d "${fake_ip_range6}" -m comment --comment SURF_FAKE6
+    if [ "${proxy_mode}" = "blacklist" ]; then
+      if [ "${#gid_list[@]}" -ne 0 ]; then
+        for gid in "${gid_list[@]}" ; do
+          ${iptables} -t mangle -A BOX_LOCAL -d "${fake_ip_range6}" -m owner --gid-owner "${gid}" -j RETURN
+        done
+      fi
+      if [ "${#uid_list[@]}" -eq 0 ]; then
+        ${iptables} -t mangle -A BOX_LOCAL -d "${fake_ip_range6}" -p tcp -j MARK --set-xmark "${mark_id}"
+        ${iptables} -t mangle -A BOX_LOCAL -d "${fake_ip_range6}" -p udp -j MARK --set-xmark "${mark_id}"
+      else
+        ${iptables} -t mangle -A BOX_LOCAL -d "${fake_ip_range6}" -j BOX_BYPASS
+        ${iptables} -t mangle -A BOX_LOCAL -d "${fake_ip_range6}" -p tcp -j MARK --set-xmark "${mark_id}"
+        ${iptables} -t mangle -A BOX_LOCAL -d "${fake_ip_range6}" -p udp -j MARK --set-xmark "${mark_id}"
+      fi
+    elif [ "${proxy_mode}" = "whitelist" ]; then
+      if [ "${#uid_list[@]}" -ne 0 ]; then
+        for appid in "${uid_list[@]}" ; do
+          ${iptables} -t mangle -A BOX_LOCAL -d "${fake_ip_range6}" -p tcp -m owner --uid-owner "${appid}" -j MARK --set-xmark "${mark_id}"
+          ${iptables} -t mangle -A BOX_LOCAL -d "${fake_ip_range6}" -p udp -m owner --uid-owner "${appid}" -j MARK --set-xmark "${mark_id}"
+        done
+      fi
+      if [ "${#gid_list[@]}" -ne 0 ]; then
+        for gid in "${gid_list[@]}" ; do
+          ${iptables} -t mangle -A BOX_LOCAL -d "${fake_ip_range6}" -p tcp -m owner --gid-owner "${gid}" -j MARK --set-xmark "${mark_id}"
+          ${iptables} -t mangle -A BOX_LOCAL -d "${fake_ip_range6}" -p udp -m owner --gid-owner "${gid}" -j MARK --set-xmark "${mark_id}"
+        done
+      fi
+    fi
+    ${iptables} -t mangle -A BOX_LOCAL -d "${fake_ip_range6}" -m mark --mark "${mark_id}" -j CONNMARK --save-mark --nfmask "${mark_id%%/*}" --ctmask "${mark_id%%/*}"
     for subnet6 in "${intranet6[@]}" ; do
       ${iptables} -t mangle -A BOX_LOCAL -d "${subnet6}" -p udp ! --dport 53 -j RETURN
       ${iptables} -t mangle -A BOX_LOCAL -d "${subnet6}" ! -p udp -j RETURN
@@ -353,11 +402,6 @@ start_tproxy_legacy() {
       ${iptables} -t mangle -A BOX_LOCAL -p udp -j MARK --set-xmark "${mark_id}"
       [ "${iptables}" = "${SYS_IPTABLES} -w 100" ] && log Info "代理模式: [全局模式] 已接管所有应用流量."
     else
-      ${iptables} -t mangle -N BOX_BYPASS
-      ${iptables} -t mangle -F BOX_BYPASS
-      for appid in "${uid_list[@]}" ; do
-        ${iptables} -t mangle -A BOX_BYPASS -m owner --uid-owner "${appid}" -j ACCEPT
-      done
       ${iptables} -t mangle -A BOX_LOCAL -j BOX_BYPASS
       ${iptables} -t mangle -A BOX_LOCAL -p tcp -j MARK --set-xmark "${mark_id}"
       ${iptables} -t mangle -A BOX_LOCAL -p udp -j MARK --set-xmark "${mark_id}"
@@ -529,6 +573,13 @@ start_tproxy_restore() {
   : > "$ffile"
   : > "$rfile"
 
+  if [ "${proxy_mode}" = "blacklist" ] && [ "${#uid_list[@]}" -ne 0 ]; then
+    need_bypass=true
+    for appid in "${uid_list[@]}"; do
+      printf '%s\n' "-A BOX_BYPASS -m owner --uid-owner ${appid} -j ACCEPT" >> "$mfile"
+    done
+  fi
+
   if [ "$v6" = "true" ]; then
     ${SYS_IP} -6 rule add fwmark "${mark_id}" table "${table_id}" pref "${table_id}"
     ${SYS_IP} -6 route add local default dev lo table "${table_id}"
@@ -543,6 +594,15 @@ start_tproxy_restore() {
 
   if [ "$v6" = "true" ]; then
     printf '%s\n' "-A BOX_EXTERNAL -s fe80::/10 -j RETURN" >> "$mfile"
+    printf '%s\n' "-A BOX_EXTERNAL -d ${fake_ip_range6} -m comment --comment SURF_FAKE6" >> "$mfile"
+    printf '%s\n' "-A BOX_EXTERNAL -d ${fake_ip_range6} -p tcp -i lo -j TPROXY --on-port ${tproxy_port} --tproxy-mark ${mark_id}" >> "$mfile"
+    printf '%s\n' "-A BOX_EXTERNAL -d ${fake_ip_range6} -p udp -i lo -j TPROXY --on-port ${tproxy_port} --tproxy-mark ${mark_id}" >> "$mfile"
+    if [ "${#ap_list[@]}" -ne 0 ] && [ "${enable_ap_proxy:-true}" = "true" ]; then
+      for ap in "${ap_list[@]}"; do
+        printf '%s\n' "-A BOX_EXTERNAL -d ${fake_ip_range6} -p tcp -i ${ap} -j TPROXY --on-port ${tproxy_port} --tproxy-mark ${mark_id}" >> "$mfile"
+        printf '%s\n' "-A BOX_EXTERNAL -d ${fake_ip_range6} -p udp -i ${ap} -j TPROXY --on-port ${tproxy_port} --tproxy-mark ${mark_id}" >> "$mfile"
+      done
+    fi
     for subnet6 in "${intranet6[@]}"; do
       printf '%s\n' "-A BOX_EXTERNAL -d ${subnet6} -p udp ! --dport 53 -j RETURN" >> "$mfile"
       printf '%s\n' "-A BOX_EXTERNAL -d ${subnet6} ! -p udp -j RETURN" >> "$mfile"
@@ -577,6 +637,36 @@ start_tproxy_restore() {
 
   if [ "$v6" = "true" ]; then
     printf '%s\n' "-A BOX_LOCAL -s fe80::/10 -j RETURN" >> "$mfile"
+    printf '%s\n' "-A BOX_LOCAL -d ${fake_ip_range6} -m comment --comment SURF_FAKE6" >> "$mfile"
+    if [ "${proxy_mode}" = "blacklist" ]; then
+      if [ "${#gid_list[@]}" -ne 0 ]; then
+        for gid in "${gid_list[@]}"; do
+          printf '%s\n' "-A BOX_LOCAL -d ${fake_ip_range6} -m owner --gid-owner ${gid} -j RETURN" >> "$mfile"
+        done
+      fi
+      if [ "${#uid_list[@]}" -eq 0 ]; then
+        printf '%s\n' "-A BOX_LOCAL -d ${fake_ip_range6} -p tcp -j MARK --set-xmark ${mark_id}" >> "$mfile"
+        printf '%s\n' "-A BOX_LOCAL -d ${fake_ip_range6} -p udp -j MARK --set-xmark ${mark_id}" >> "$mfile"
+      else
+        printf '%s\n' "-A BOX_LOCAL -d ${fake_ip_range6} -j BOX_BYPASS" >> "$mfile"
+        printf '%s\n' "-A BOX_LOCAL -d ${fake_ip_range6} -p tcp -j MARK --set-xmark ${mark_id}" >> "$mfile"
+        printf '%s\n' "-A BOX_LOCAL -d ${fake_ip_range6} -p udp -j MARK --set-xmark ${mark_id}" >> "$mfile"
+      fi
+    elif [ "${proxy_mode}" = "whitelist" ]; then
+      if [ "${#uid_list[@]}" -ne 0 ]; then
+        for appid in "${uid_list[@]}"; do
+          printf '%s\n' "-A BOX_LOCAL -d ${fake_ip_range6} -p tcp -m owner --uid-owner ${appid} -j MARK --set-xmark ${mark_id}" >> "$mfile"
+          printf '%s\n' "-A BOX_LOCAL -d ${fake_ip_range6} -p udp -m owner --uid-owner ${appid} -j MARK --set-xmark ${mark_id}" >> "$mfile"
+        done
+      fi
+      if [ "${#gid_list[@]}" -ne 0 ]; then
+        for gid in "${gid_list[@]}"; do
+          printf '%s\n' "-A BOX_LOCAL -d ${fake_ip_range6} -p tcp -m owner --gid-owner ${gid} -j MARK --set-xmark ${mark_id}" >> "$mfile"
+          printf '%s\n' "-A BOX_LOCAL -d ${fake_ip_range6} -p udp -m owner --gid-owner ${gid} -j MARK --set-xmark ${mark_id}" >> "$mfile"
+        done
+      fi
+    fi
+    printf '%s\n' "-A BOX_LOCAL -d ${fake_ip_range6} -m mark --mark ${mark_id} -j CONNMARK --save-mark --nfmask ${mark_id%%/*} --ctmask ${mark_id%%/*}" >> "$mfile"
     for subnet6 in "${intranet6[@]}"; do
       printf '%s\n' "-A BOX_LOCAL -d ${subnet6} -p udp ! --dport 53 -j RETURN" >> "$mfile"
       printf '%s\n' "-A BOX_LOCAL -d ${subnet6} ! -p udp -j RETURN" >> "$mfile"
@@ -599,10 +689,6 @@ start_tproxy_restore() {
       printf '%s\n' "-A BOX_LOCAL -p tcp -j MARK --set-xmark ${mark_id}" >> "$mfile"
       printf '%s\n' "-A BOX_LOCAL -p udp -j MARK --set-xmark ${mark_id}" >> "$mfile"
     else
-      need_bypass=true
-      for appid in "${uid_list[@]}"; do
-        printf '%s\n' "-A BOX_BYPASS -m owner --uid-owner ${appid} -j ACCEPT" >> "$mfile"
-      done
       printf '%s\n' "-A BOX_LOCAL -j BOX_BYPASS" >> "$mfile"
       printf '%s\n' "-A BOX_LOCAL -p tcp -j MARK --set-xmark ${mark_id}" >> "$mfile"
       printf '%s\n' "-A BOX_LOCAL -p udp -j MARK --set-xmark ${mark_id}" >> "$mfile"
@@ -836,13 +922,13 @@ stop_tproxy() {
       while ${SYS_IPTABLES} -t nat -D PREROUTING -d "${fake_ip_range_v4}" -p icmp -j DNAT --to-destination 127.0.0.1 2>/dev/null; do :; done
     fi
 
+    ${iptables} -t mangle -F BOX_LOCAL
     while ${iptables} -t mangle -D BOX_LOCAL -j BOX_BYPASS 2>/dev/null; do :; done
     ${iptables} -t mangle -F BOX_BYPASS
     ${iptables} -t mangle -X BOX_BYPASS
 
     ${iptables} -t mangle -F BOX_EXTERNAL
     ${iptables} -t mangle -X BOX_EXTERNAL
-    ${iptables} -t mangle -F BOX_LOCAL
     ${iptables} -t mangle -X BOX_LOCAL
     ${iptables} -t mangle -F DIVERT
     ${iptables} -t mangle -X DIVERT
@@ -1538,6 +1624,8 @@ check_rules() {
             check_hook "${SYS_IP6TABLES}" mangle OUTPUT BOX_LOCAL || missing="${missing} ip6/mangle/OUTPUT/BOX_LOCAL"
             check_mark_rule "$ip6cmd" || missing="${missing} ip6-rule-2024"
             check_mark_route "$ip6cmd" || missing="${missing} ip6-route-2024"
+            check_rule "${SYS_IP6TABLES}" mangle BOX_EXTERNAL -d "${fake_ip_range6}" -m comment --comment SURF_FAKE6 || missing="${missing} ip6-fake6-external"
+            check_rule "${SYS_IP6TABLES}" mangle BOX_LOCAL -d "${fake_ip_range6}" -m comment --comment SURF_FAKE6 || missing="${missing} ip6-fake6-local"
 
             check_rule "${SYS_IP6TABLES}" mangle BOX_EXTERNAL -p tcp -i lo -j TPROXY --on-port "${tproxy_port}" --tproxy-mark "${mark_id}" || missing="${missing} tproxy-v6-tcp"
             check_rule "${SYS_IP6TABLES}" mangle BOX_EXTERNAL -p udp -i lo -j TPROXY --on-port "${tproxy_port}" --tproxy-mark "${mark_id}" || missing="${missing} tproxy-v6-udp"
@@ -1643,6 +1731,7 @@ check_clean() {
   check_chain "${SYS_IPTABLES}" mangle DIVERT && bad="${bad} mangle/DIVERT"
   check_chain "${SYS_IPTABLES}" nat BOX_BYPASS && bad="${bad} nat/BOX_BYPASS"
   check_chain "${SYS_IPTABLES}" mangle BOX_BYPASS && bad="${bad} mangle/BOX_BYPASS"
+  check_chain "${SYS_IP6TABLES}" mangle BOX_BYPASS && bad="${bad} ip6/mangle/BOX_BYPASS"
   check_chain "${SYS_IPTABLES}" mangle LOCAL_IP_V4 && bad="${bad} mangle/LOCAL_IP_V4"
   check_chain "${SYS_IPTABLES}" nat LOCAL_IP_V4 && bad="${bad} nat/LOCAL_IP_V4"
   check_chain "${SYS_IP6TABLES}" mangle LOCAL_IP_V6 && bad="${bad} ip6/mangle/LOCAL_IP_V6"
