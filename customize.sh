@@ -256,7 +256,7 @@ sync_version_from_module_prop
       [ -f "$OLD_CONFIG" ] && {
         print_lang "正在迁移网络服务控制设置..." "Migrating network service control settings..."
         TMP_CONFIG="${NEW_CONFIG}.tmp"; cp -f "$NEW_CONFIG" "$TMP_CONFIG"
-        VARS="enable_network_service_control bypass_via_iptables enable_cellular_proxy enable_wifi_proxy enable_ssid_filter enable_mac_filter use_wifi_list_mode blacklist_wifi_macs whitelist_wifi_macs blacklist_wifi_ssids whitelist_wifi_ssids ap_list enable_ap_proxy ap_bypass_dns gid_list user_packages_list proxy_mode proxy_method ipv6 ipv6_disable_exclude"
+        VARS="bin_name redir_port tproxy_port clash_dns_port mihomo_dns_forward bypass_ike_natt bypass_ike_natt_ports fake_ip_range_v4 fake_ip_range6 tun_device netfilt_logs box_user_group box_path bin_path run_path pid_file intranet intranet6 ipv6 ipv6_disable_exclude proxy_method proxy_mode user_packages_list gid_list ap_list enable_ap_proxy ap_bypass_dns tether_offload ignore_out_list enable_network_service_control bypass_via_iptables enable_cellular_proxy enable_wifi_proxy enable_ssid_filter enable_mac_filter use_wifi_list_mode blacklist_wifi_macs whitelist_wifi_macs blacklist_wifi_ssids whitelist_wifi_ssids"
         for var in $VARS; do
           val=$(grep "^${var}=" "$OLD_CONFIG" | cut -d'=' -f2-)
           [ -n "$val" ] && sed "s@^${var}=.*@${var}=${val}@" "$TMP_CONFIG" > "${TMP_CONFIG}.bak" && mv -f "${TMP_CONFIG}.bak" "$TMP_CONFIG"
