@@ -1,5 +1,15 @@
 #!/system/bin/sh
 
+cleanup_surfing_settings() {
+    settings delete global surfing >/dev/null 2>&1 || true
+    settings delete global surfing_sync_data >/dev/null 2>&1 || true
+    settings delete global surfing_device_name >/dev/null 2>&1 || true
+    settings put global tether_offload_disabled 0 >/dev/null 2>&1 || true
+    device_config put connectivity override_tether_enable_bpf_offload true >/dev/null 2>&1 || true
+}
+
+cleanup_surfing_settings
+
 rm -f /data/adb/service.d/Surfing_service.sh 2>/dev/null
 rm -f /data/adb/ksu/service.d/Surfing_service.sh 2>/dev/null
 rm -rf /data/adb/box_bll 2>/dev/null
@@ -56,9 +66,19 @@ uninstall_package() {
     pm uninstall "$package_name" || pm uninstall --user 0 "$package_name"
 }
 
+cleanup_surfing_settings() {
+    settings delete global surfing >/dev/null 2>&1 || true
+    settings delete global surfing_sync_data >/dev/null 2>&1 || true
+    settings delete global surfing_device_name >/dev/null 2>&1 || true
+    settings put global tether_offload_disabled 0 >/dev/null 2>&1 || true
+    device_config put connectivity override_tether_enable_bpf_offload true >/dev/null 2>&1 || true
+}
+
 while [ "$(getprop vold.decrypt)" = "1" ]; do
     sleep 2
 done
+
+cleanup_surfing_settings
 
 uninstall_package "com.github.surfing"
 uninstall_package "com.surfing.tile"
