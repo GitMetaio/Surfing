@@ -273,8 +273,10 @@ sync_version_from_module_prop
       restore_subscribe_urls
 
       for pid in $(pidof inotifyd); do grep -qE "box.inotify|net.inotify|ctr.inotify" "/proc/$pid/cmdline" 2>/dev/null && kill "$pid"; done
+      pkill -f "addr.monitor netlink:addr" 2>/dev/null
 
       run_watch "box.inotify" "$HOSTS_PATH"; run_watch "box.inotify" "$SURFING_PATH"; run_watch "net.inotify" "$NET_PATH"; run_watch "ctr.inotify" "$CTR_PATH"
+      [ -f "${SCRIPTS_PATH}/addr.monitor" ] && chmod 755 "${SCRIPTS_PATH}/addr.monitor" && "$BIN_PATH/setsid" "${SCRIPTS_PATH}/addr.monitor" "netlink:addr" >/dev/null 2>&1 &
 
       sleep 1
       cp -f "$MODPATH/box_bll/clash/etc/hosts" "$BOX_BLL_PATH/clash/etc/"

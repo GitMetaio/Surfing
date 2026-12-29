@@ -2,6 +2,7 @@
 export PATH="/data/adb/box_bll/bin:$PATH"
 
 events=$1
+source_tag="${2:-}"
 
 scripts=$(realpath "$0")
 scripts_dir=$(dirname "${scripts}")
@@ -66,8 +67,9 @@ clear_links() {
 }
 
 rules_add() {
+    local force="${1:-}"
     local now_ts=$(date +%s)
-    if [ -f "$RULES_LOCK" ]; then
+    if [ "$force" != "force" ] && [ -f "$RULES_LOCK" ]; then
         local last_ts=$(cat "$RULES_LOCK")
         [ $((now_ts - last_ts)) -lt 2 ] && return
     fi
@@ -88,7 +90,11 @@ rules_add() {
 }
 
 [ "$events" = "w" ] && {
-    rules_add
+    if [ "$source_tag" = "netlink:addr" ]; then
+        rules_add force
+    else
+        rules_add
+    fi
     bin_pid=$(pidof "${bin_name}")
     if [ -n "${bin_pid}" ]; then
         "${BOX_IPTABLES}" ipv6-refresh >> "${RUN_LOG}" 2>> "${ERR_LOG}"
