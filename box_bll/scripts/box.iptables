@@ -1016,6 +1016,7 @@ ipv6_filter_enable() {
   {
     ${SYS_IP6TABLES} -w 100 -t filter -N IPV6_DISABLE
     ${SYS_IP6TABLES} -w 100 -t filter -F IPV6_DISABLE
+    ${SYS_IP6TABLES} -w 100 -t filter -A IPV6_DISABLE -o lo -j RETURN
     ${SYS_IP6TABLES} -w 100 -t filter -A IPV6_DISABLE -m owner --uid-owner 0-9999 -j RETURN
     if [ -n "${box_user}" ]; then
       ${SYS_IP6TABLES} -w 100 -t filter -A IPV6_DISABLE -m owner --uid-owner "${box_user}" -j RETURN
