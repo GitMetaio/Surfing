@@ -1192,19 +1192,34 @@ tun_forward_ip_rules() {
     ${SYS_IP} rule "$1" lookup main pref 7000
 }
 
+tun_forward_del_rule() {
+    local family="$1"
+    shift
+    local n=0
+    if [ "${family}" = "-6" ]; then
+        while [ "$n" -lt 16 ] && ${SYS_IP} -6 rule del "$@" 2>/dev/null; do
+            n=$((n + 1))
+        done
+    else
+        while [ "$n" -lt 16 ] && ${SYS_IP} rule del "$@" 2>/dev/null; do
+            n=$((n + 1))
+        done
+    fi
+}
+
 tun_forward_ip_rules_del() {
     {
-        ${SYS_IP} rule del pref 5000
-        ${SYS_IP} rule del pref 5010
-        ${SYS_IP} rule del pref 5020
-        ${SYS_IP} rule del pref 5030
-        ${SYS_IP} rule del pref 5040
-        ${SYS_IP} rule del pref 5050
-        ${SYS_IP} rule del pref 6000
-        ${SYS_IP} rule del pref 7000
-        ${SYS_IP} rule del pref 8000
-        ${SYS_IP} rule del pref 8990
-        ${SYS_IP} -6 rule del pref 8990
+        tun_forward_del_rule -4 iif lo goto 6000 pref 5000
+        tun_forward_del_rule -4 iif "${tun_device}" lookup main suppress_prefixlength 0 pref 5010
+        tun_forward_del_rule -4 iif "${tun_device}" goto 6000 pref 5020
+        tun_forward_del_rule -4 from 10.0.0.0/8 lookup "${tun_table_index}" pref 5030
+        tun_forward_del_rule -4 from 172.16.0.0/12 lookup "${tun_table_index}" pref 5040
+        tun_forward_del_rule -4 from 192.168.0.0/16 lookup "${tun_table_index}" pref 5050
+        tun_forward_del_rule -4 nop pref 6000
+        tun_forward_del_rule -4 lookup main pref 7000
+        tun_forward_del_rule -4 from all iif "${tun_device}" lookup main suppress_prefixlength 0 pref 8000
+        tun_forward_del_rule -4 not iif lo goto 9010 pref 8990
+        tun_forward_del_rule -6 not iif lo goto 9010 pref 8990
     } >/dev/null 2>&1
 }
 
