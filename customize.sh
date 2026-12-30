@@ -226,6 +226,7 @@ sync_version_from_module_prop
       install_surfingtile_if_needed
       cp -f "$MODPATH/box_bll/bin/busybox" "$BIN_PATH/busybox" && init_busybox_toolchain
       cp -f "$MODPATH/box_bll/bin/curl" "$BIN_PATH/curl"
+      cp -f "$MODPATH/box_bll/bin/conntrack" "$BIN_PATH/conntrack"
       extract_subscribe_urls
 
       if pm path "com.github.surfing" >/dev/null 2>&1; then

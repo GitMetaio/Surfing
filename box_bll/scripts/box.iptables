@@ -1361,7 +1361,7 @@ destroy_all_rules() {
     ap_dns_bypass_disable
     [ -f "${scripts_dir}/box.block" ] && "${scripts_dir}/box.block" disable >/dev/null 2>&1
 
-    echo 1 > /proc/sys/net/netfilter/nf_conntrack_flush
+    "${box_path}/bin/conntrack" -F
   } >/dev/null 2>&1
 }
 state_dir="${state_dir:-/dev/.surfing}"
