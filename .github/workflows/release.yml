@@ -3,13 +3,15 @@ name: Release
 on:
   push:
     paths:
-      - 'Surfing.json'
+      - 'module.prop'
 
 permissions:
   contents: write
+  pull-requests: read
 
 jobs:
   Production-Build:
+    if: ${{ !startsWith(github.event.head_commit.message, 'chore(changelog):') }}
     runs-on: ubuntu-latest
 
     env:
@@ -21,28 +23,46 @@ jobs:
         uses: actions/checkout@v7
         with:
           submodules: recursive
+          ref: main
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Get Version number
         id: version
         run: |
-          version=$(grep 'version=' module.prop | awk -F '=' '{print $2}' | sed 's/ (.*)//')
+          version=$(grep '^version=' module.prop | awk -F '=' '{print $2}' | sed 's/ (.*)//')
+          version_code=$(grep '^versionCode=' module.prop | awk -F '=' '{print $2}' | sed 's/ (.*)//')
           echo "TAG_NAME=${version}" >> $GITHUB_ENV
-          echo "Version extracted: ${version}"
+          echo "VERSION_CODE=${version_code}" >> $GITHUB_ENV
+          echo "Version extracted: ${version} (${version_code})"
+
+      - name: Resolve previous release tag
+        run: |
+          base=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude "$TAG_NAME" HEAD 2>/dev/null || true)
+          if [ -n "$base" ] && [ "$(git rev-parse "$base^{commit}")" = "$(git rev-parse HEAD)" ]; then
+            base=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude "$TAG_NAME" HEAD^ 2>/dev/null || true)
+          fi
+          if [ -z "$base" ]; then
+            base=$(git rev-list --max-parents=0 HEAD)
+          fi
+          echo "BASE_TAG=$base" >> "$GITHUB_ENV"
+          echo "Base: $base"
+
+      - name: Generate Release changelog
+        run: |
+          python3 .github/scripts/release.py \
+            --base "$BASE_TAG" \
+            --head HEAD \
+            --repo "${{ github.repository }}" \
+            --mode release \
+            --version "$TAG_NAME" \
+            --version-code "$VERSION_CODE" \
+            --output release_notes.txt \
+            --changelog-output changelog_section.md \
+            --surfing-json-output /tmp/Surfing.json.new
 
       - name: Run build.sh
         run: sh build.sh
-
-      - name: Determine Tag Name
-        id: tag
-        run: echo "TAG_NAME=${{ env.TAG_NAME }}" >> $GITHUB_ENV
-
-      - name: Get Latest Changelog
-        id: changelog
-        run: |
-          latest_version=$(grep -m1 '^# v[0-9.]\+' changelog.md | sed 's/# v//')
-          sed -n "/^# v${latest_version}/,/^# v[0-9.]\+/p" changelog.md | sed -e "/^# v${latest_version}/d" -e "/^# v[0-9.]\+/d" > release_notes.txt
-          echo "# What's Changed" | cat - release_notes.txt > temp && mv temp release_notes.txt
-          echo "CHANGELOG=release_notes.txt" >> $GITHUB_ENV
 
       - name: Upload Release
         uses: softprops/action-gh-release@v3
@@ -51,3 +71,28 @@ jobs:
           files: Surfing_${{ env.TAG_NAME }}_release.zip
           generate_release_notes: false
           body_path: release_notes.txt
+
+      - name: Sync release metadata
+        run: |
+          git checkout -- .
+          cp /tmp/Surfing.json.new Surfing.json
+          if ! grep -q "^# ${TAG_NAME}$" changelog.md; then
+            {
+              cat changelog_section.md
+              echo
+              cat changelog.md
+            } > changelog.md.new
+            mv changelog.md.new changelog.md
+          else
+            echo "changelog.md already contains ${TAG_NAME}"
+          fi
+          git config --local user.email "49699333+dependabot[bot]@users.noreply.github.com"
+          git config --local user.name "dependabot[bot]"
+          git add Surfing.json changelog.md
+          if git diff --cached --quiet; then
+            echo "release metadata already up to date"
+            exit 0
+          fi
+          git commit -m "chore(changelog): sync release metadata for ${TAG_NAME}"
+          git pull --rebase origin main
+          git push origin HEAD:main

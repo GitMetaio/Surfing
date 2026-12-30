@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: write
+  pull-requests: read
 
 jobs:
   Fetch-Data:
@@ -56,8 +57,8 @@ jobs:
 
       - name: Push Changes
         run: |
-          git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git config --local user.name "github-actions[bot]"
+          git config --local user.email "49699333+dependabot[bot]@users.noreply.github.com"
+          git config --local user.name "dependabot[bot]"
           git add stats.json .stats_state
           git commit -m "chore: sync download metrics to data" || exit 0
           git push origin data
@@ -76,7 +77,9 @@ jobs:
         uses: actions/checkout@v7
         with:
           submodules: recursive
-          ref: main
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Set Timestamp
         id: set_timestamp
@@ -84,6 +87,31 @@ jobs:
 
       - name: Get Short Commit Hash
         run: echo "SHORT_HASH=${GITHUB_SHA::7}" >> $GITHUB_ENV
+
+      - name: Resolve previous release tag
+        id: base
+        run: |
+          base=$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD 2>/dev/null || true)
+          if [ -n "$base" ] && [ "$(git rev-parse "$base^{commit}")" = "$(git rev-parse HEAD)" ]; then
+            base=$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD^ 2>/dev/null || true)
+          fi
+          if [ -z "$base" ]; then
+            base=$(git rev-list --max-parents=0 HEAD)
+          fi
+          echo "BASE_TAG=$base" >> "$GITHUB_ENV"
+          echo "Base: $base"
+
+      - name: Generate Alpha changelog
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 .github/scripts/release.py \
+            --base "$BASE_TAG" \
+            --head HEAD \
+            --repo "${{ github.repository }}" \
+            --mode alpha \
+            --timestamp "$TIMESTAMP" \
+            --output alpha_notes.md
 
       - name: Run build.sh
         run: sh build.sh
@@ -106,8 +134,5 @@ jobs:
           tag_name: Prerelease-Alpha
           files: Surfing_alpha_${{ env.SHORT_HASH }}.zip
           prerelease: true
-          generate_release_notes: true
-          body: |
-            Synchronize the latest code updates of branches and keep only the latest version  
-            
-            Release Timestamp: ${{ env.TIMESTAMP }}
+          generate_release_notes: false
+          body_path: alpha_notes.md
