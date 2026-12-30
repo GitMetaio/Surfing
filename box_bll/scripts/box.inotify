@@ -137,10 +137,13 @@ handle_hosts_event
 
 ensure_inotifyd() {
     local script="$1" target="$2"
-    [ -e "$target" ] || return 0
+    case "$target" in
+        netlink:*) [ -x "${SCRIPTS_DIR}/${script}" ] || return 0 ;;
+        *) [ -e "$target" ] || return 0 ;;
+    esac
     watcher_running "$script" "$target" && return 0
     log Warn "监听中断，执行自愈重建: ${target}"
-    pkill -9 -f "$(watcher_pattern "$script" "$target")" >/dev/null 2>&1
+    watcher_stop "$script" "$target" >/dev/null 2>&1
     sleep 1
     if watcher_start "$script" "$target"; then
         log Info "守护进程已在后台重建运行."

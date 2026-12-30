@@ -11,11 +11,19 @@ watcher_list() {
         'box.inotify|/data/adb/modules/Surfing' \
         'box.inotify|/data/adb/box_bll/clash/etc' \
         'net.inotify|/data/misc/net' \
-        'ctr.inotify|/data/misc/net/rt_tables'
+        'ctr.inotify|/data/misc/net/rt_tables' \
+        'addr.monitor|netlink:addr'
 }
 
 watcher_pattern() {
-    printf 'inotifyd %s/%s %s' "$watchers_scripts_dir" "$1" "$2"
+    case "$2" in
+        netlink:*)
+            printf '%s/%s %s' "$watchers_scripts_dir" "$1" "$2"
+            ;;
+        *)
+            printf 'inotifyd %s/%s %s' "$watchers_scripts_dir" "$1" "$2"
+            ;;
+    esac
 }
 
 watcher_pids() {
@@ -28,10 +36,20 @@ watcher_running() {
 
 watcher_start() {
     local script="$1" target="$2"
-    [ -e "$target" ] || return 1
-    watcher_running "$script" "$target" && return 0
-    "${watchers_bin_dir}/setsid" "${watchers_bin_dir}/inotifyd" \
-        "${watchers_scripts_dir}/${script}" "$target" >/dev/null 2>&1 &
+    case "$target" in
+        netlink:*)
+            [ -x "${watchers_scripts_dir}/${script}" ] || return 1
+            watcher_running "$script" "$target" && return 0
+            "${watchers_bin_dir}/setsid" "${watchers_scripts_dir}/${script}" \
+                "$target" >/dev/null 2>&1 &
+            ;;
+        *)
+            [ -e "$target" ] || return 1
+            watcher_running "$script" "$target" && return 0
+            "${watchers_bin_dir}/setsid" "${watchers_bin_dir}/inotifyd" \
+                "${watchers_scripts_dir}/${script}" "$target" >/dev/null 2>&1 &
+            ;;
+    esac
 }
 
 watcher_stop() {
@@ -39,11 +57,13 @@ watcher_stop() {
     pids=$(watcher_pids "$script" "$target")
     [ -n "$pids" ] || return 0
     for pid in $pids; do
+        pkill -P "$pid" 2>/dev/null
         kill "$pid" 2>/dev/null
     done
     sleep 0.2
     pids=$(watcher_pids "$script" "$target")
     for pid in $pids; do
+        pkill -9 -P "$pid" 2>/dev/null
         kill -9 "$pid" 2>/dev/null
     done
 }
