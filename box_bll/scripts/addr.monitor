@@ -12,6 +12,7 @@ state_dir="${state_dir:-/dev/.surfing}"
 chmod 700 "${state_dir}" 2>/dev/null
 
 LOCKDIR="${state_dir}/addr_monitor.lock"
+PENDING_FILE="${state_dir}/addr_monitor.pending"
 
 uptime_sec() {
     local _up _rest
@@ -19,36 +20,77 @@ uptime_sec() {
     printf '%s\n' "${_up%%.*}"
 }
 
-acquire_debounce_lock() {
-    if mkdir "${LOCKDIR}" 2>/dev/null; then
-        uptime_sec > "${LOCKDIR}/ts" 2>/dev/null
-        return 0
+lock_holder_alive() {
+    local _pid _ts _now
+    if [ -f "${LOCKDIR}/pid" ]; then
+        read _pid < "${LOCKDIR}/pid" 2>/dev/null
+        [ -n "${_pid}" ] && kill -0 "${_pid}" 2>/dev/null
+        return $?
     fi
     if [ -f "${LOCKDIR}/ts" ]; then
-        local _ts _now
         read _ts < "${LOCKDIR}/ts" 2>/dev/null
         _now=$(uptime_sec)
-        if [ -n "$_ts" ] && [ $((_now - _ts)) -gt 30 ]; then
-            rm -rf "${LOCKDIR}" 2>/dev/null
-            if mkdir "${LOCKDIR}" 2>/dev/null; then
-                uptime_sec > "${LOCKDIR}/ts" 2>/dev/null
-                return 0
-            fi
+        if [ -n "${_ts}" ] && [ $((_now - _ts)) -le 30 ]; then
+            return 0
         fi
     fi
     return 1
 }
 
-trigger_sync() {
-    acquire_debounce_lock || return 0
-    (
-        trap 'rm -rf "${LOCKDIR}" 2>/dev/null' EXIT
+acquire_debounce_lock() {
+    local _try=0
+    while [ "${_try}" -lt 3 ]; do
+        if mkdir "${LOCKDIR}" 2>/dev/null; then
+            uptime_sec > "${LOCKDIR}/ts" 2>/dev/null
+            return 0
+        fi
+        if lock_holder_alive; then
+            return 1
+        fi
+        rm -rf "${LOCKDIR}" 2>/dev/null
+        _try=$((_try + 1))
+    done
+    return 1
+}
+
+run_sync_worker() {
+    local _self_pid=""
+    trap 'rm -rf "${LOCKDIR}" 2>/dev/null' EXIT INT TERM HUP
+    while true; do
+        rm -f "${PENDING_FILE}" 2>/dev/null
         sleep 0.1
         [ -x "${scripts_dir}/net.inotify" ] && "${scripts_dir}/net.inotify" w "netlink:addr" >/dev/null 2>&1
         if [ "${enable_network_service_control:-false}" = "true" ] && [ -x "${scripts_dir}/ctr.inotify" ]; then
             "${scripts_dir}/ctr.inotify" w >/dev/null 2>&1
         fi
+        if [ -f "${PENDING_FILE}" ]; then
+            continue
+        fi
+        _self_pid=""
+        [ -f "${LOCKDIR}/pid" ] && read _self_pid < "${LOCKDIR}/pid" 2>/dev/null
+        trap - EXIT INT TERM HUP
+        rm -rf "${LOCKDIR}" 2>/dev/null
+        if [ -f "${PENDING_FILE}" ]; then
+            if mkdir "${LOCKDIR}" 2>/dev/null; then
+                uptime_sec > "${LOCKDIR}/ts" 2>/dev/null
+                [ -n "${_self_pid}" ] && printf '%s\n' "${_self_pid}" > "${LOCKDIR}/pid" 2>/dev/null
+                trap 'rm -rf "${LOCKDIR}" 2>/dev/null' EXIT INT TERM HUP
+                continue
+            fi
+        fi
+        break
+    done
+}
+
+trigger_sync() {
+    if ! acquire_debounce_lock; then
+        : > "${PENDING_FILE}" 2>/dev/null
+        return 0
+    fi
+    (
+        run_sync_worker
     ) </dev/null >/dev/null 2>&1 &
+    printf '%s\n' "$!" > "${LOCKDIR}/pid" 2>/dev/null
 }
 
 # Verify system ip binary exists before entering loop
@@ -58,7 +100,7 @@ fi
 
 cleanup() {
     pkill -P "$$" 2>/dev/null
-    rm -rf "${LOCKDIR}" 2>/dev/null
+    rm -rf "${LOCKDIR}" "${PENDING_FILE}" 2>/dev/null
     exit 0
 }
 trap cleanup INT TERM HUP
