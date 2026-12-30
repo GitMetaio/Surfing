@@ -59,8 +59,8 @@ run_sync_worker() {
     while true; do
         rm -f "${PENDING_FILE}" 2>/dev/null
         sleep 0.1
-        [ -x "${scripts_dir}/net.inotify" ] && "${scripts_dir}/net.inotify" w "netlink:addr" >/dev/null 2>&1
-        if [ "${enable_network_service_control:-false}" = "true" ] && [ -x "${scripts_dir}/ctr.inotify" ]; then
+        "${scripts_dir}/net.inotify" w "netlink:addr" >/dev/null 2>&1
+        if [ "${enable_network_service_control:-false}" = "true" ]; then
             "${scripts_dir}/ctr.inotify" w >/dev/null 2>&1
         fi
         if [ -f "${PENDING_FILE}" ]; then
@@ -92,11 +92,6 @@ trigger_sync() {
     ) </dev/null >/dev/null 2>&1 &
     printf '%s\n' "$!" > "${LOCKDIR}/pid" 2>/dev/null
 }
-
-# Verify system ip binary exists before entering loop
-if [ ! -x "${SYS_IP}" ]; then
-    exit 0
-fi
 
 cleanup() {
     pkill -P "$$" 2>/dev/null

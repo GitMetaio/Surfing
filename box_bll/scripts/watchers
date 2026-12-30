@@ -38,7 +38,6 @@ watcher_start() {
     local script="$1" target="$2"
     case "$target" in
         netlink:*)
-            [ -x "${watchers_scripts_dir}/${script}" ] || return 1
             watcher_running "$script" "$target" && return 0
             "${watchers_bin_dir}/setsid" "${watchers_scripts_dir}/${script}" \
                 "$target" >/dev/null 2>&1 &

@@ -61,11 +61,9 @@ done
 
 safe_inotifyd "${SCRIPTS_DIR}/net.inotify" "$NET_DIR"
 safe_inotifyd "${SCRIPTS_DIR}/ctr.inotify" "$CTR_FILE"
-if [ -x "${SCRIPTS_DIR}/addr.monitor" ]; then
-    pkill -f "${SCRIPTS_DIR}/addr.monitor netlink:addr" > /dev/null 2>&1
-    sleep 0.2
-    nohup "${SCRIPTS_DIR}/addr.monitor" "netlink:addr" > /dev/null 2>&1 &
-fi
+pkill -f "${SCRIPTS_DIR}/addr.monitor netlink:addr" > /dev/null 2>&1
+sleep 0.2
+nohup "${SCRIPTS_DIR}/addr.monitor" "netlink:addr" > /dev/null 2>&1 &
 ) &
 
 delete_op_coloros16_fw_rules() {

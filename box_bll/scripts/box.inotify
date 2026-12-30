@@ -138,7 +138,7 @@ handle_hosts_event
 ensure_inotifyd() {
     local script="$1" target="$2"
     case "$target" in
-        netlink:*) [ -x "${SCRIPTS_DIR}/${script}" ] || return 0 ;;
+        netlink:*) ;;
         *) [ -e "$target" ] || return 0 ;;
     esac
     watcher_running "$script" "$target" && return 0
