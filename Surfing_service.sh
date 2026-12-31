@@ -16,6 +16,7 @@ BASE_MODULES_DIR="/data/adb/modules"
 
 SURFING_DIR="${BASE_MODULES_DIR}/Surfing"
 SCRIPTS_DIR="/data/adb/box_bll/scripts"
+BIN_DIR="/data/adb/box_bll/bin"
 
 [ -f "${SCRIPTS_DIR}/box.config" ] && . "${SCRIPTS_DIR}/box.config"
 state_dir="${state_dir:-/dev/.surfing}"
@@ -24,7 +25,7 @@ state_dir="${state_dir:-/dev/.surfing}"
 until [ "$(getprop sys.boot_completed)" = "1" ]; do
   sleep 3
 done
-SURFING_BOOT=1 "${SCRIPTS_DIR}/start"
+BOX_BOOT=1 "${SCRIPTS_DIR}/box.boot"
 ) &
 
 HOSTS_PATH="/data/adb/box_bll/clash/etc"
@@ -40,16 +41,9 @@ if [ -f "$HOSTS_FILE" ]; then
 fi
 
 sleep 1
-safe_inotifyd() {
-    local script="$1"
-    local target="$2"
-    pkill -f "inotifyd $script $target" > /dev/null 2>&1
-    sleep 0.5
-    nohup inotifyd "$script" "$target" > /dev/null 2>&1 &
-}
-
-safe_inotifyd "${SCRIPTS_DIR}/box.inotify" "$SURFING_DIR"
-safe_inotifyd "${SCRIPTS_DIR}/box.inotify" "$HOSTS_PATH"
+pkill -f "${BIN_DIR}/box_monitor events" > /dev/null 2>&1
+sleep 0.2
+nohup "${BIN_DIR}/box_monitor" "events" > /dev/null 2>&1 &
 
 (
 NET_DIR="/data/misc/net"
@@ -59,11 +53,9 @@ while [ ! -f "$CTR_FILE" ]; do
   sleep 3
 done
 
-safe_inotifyd "${SCRIPTS_DIR}/net.inotify" "$NET_DIR"
-safe_inotifyd "${SCRIPTS_DIR}/ctr.inotify" "$CTR_FILE"
-pkill -f "${SCRIPTS_DIR}/addr.monitor netlink:addr" > /dev/null 2>&1
+pkill -f "${BIN_DIR}/box_monitor addr" > /dev/null 2>&1
 sleep 0.2
-nohup "${SCRIPTS_DIR}/addr.monitor" "netlink:addr" > /dev/null 2>&1 &
+nohup "${BIN_DIR}/box_monitor" "addr" > /dev/null 2>&1 &
 ) &
 
 delete_op_coloros16_fw_rules() {

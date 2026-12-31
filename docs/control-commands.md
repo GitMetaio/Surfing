@@ -265,10 +265,10 @@ su -c '/data/adb/box_bll/scripts/net.inotify w'
 
 ```text
 /data/adb/service.d/Surfing_service.sh
-  -> SURFING_BOOT=1 /data/adb/box_bll/scripts/start
+  -> BOX_BOOT=1 /data/adb/box_bll/scripts/box.boot
 ```
 
-`start` 只允许启动流程调用，存在 `manual` 或 `disable` 时不会启动
+`box.boot` 只允许启动流程调用，存在 `manual` 或 `disable` 时不会启动
 
 ### 5.2 APP/磁贴
 
