@@ -171,7 +171,7 @@ phase 为 building/stopping/stopped
 | 命令 | 语义 |
 |---|---|
 | `box.iptables sync-local-ips` | 批量重建 `LOCAL_IP_V4/V6` 防回环地址链 |
-| `box.iptables ipv6-refresh` | 检查 IPv6 禁用/恢复状态 |
+| `box.iptables ipv6-refresh` | 检查并按当前网络重新应用接口 IPv6 禁用/恢复状态 |
 
 ### 3.4 临时旁路
 
@@ -188,14 +188,21 @@ bypass-* 是临时旁路，不是服务总开关
 当 `bypass_via_iptables=true` 时，SSID/MAC 旁路使用 `bypass-enable/disable`，核心和常驻链保留
 当 `bypass_via_iptables=false` 时，旁路会停止核心并调用 `box.iptables disarm`
 
-### 3.5 协议栈和 TUN
+### 3.5 IPv6 控制和 TUN
 
 | 命令 | 语义 |
 |---|---|
-| `box.iptables enable_ipv6` | 恢复 IPv6 协议栈 |
-| `box.iptables disable_ipv6` | 禁用 IPv6 协议栈 |
+| `box.iptables enable_ipv6` | 恢复被禁用的接口 IPv6 |
+| `box.iptables disable_ipv6` | 接口级禁用 IPv6（自动排除 IMS PDN 接口） |
 | `box.iptables tun_forward_enable` | 开启 TUN 热点/转发规则 |
 | `box.iptables tun_forward_disable` | 关闭 TUN 热点/转发规则 |
+
+```text
+ipv6="disable" 会禁用 rmnet*/ccmni*/seth*/wwan*/pdp* 及 ap_list 接口的 IPv6
+通过 dumpsys connectivity 识别 Capabilities 包含 IMS 的接口并自动排除，保留 VoLTE/VoNR IPv6
+ipv6_disable_exclude 可额外排除接口，支持通配符，多个接口用空格分隔，例如：ipv6_disable_exclude=("ccmni1" "ccmni2")
+```
+
 
 ---
 
@@ -294,9 +301,7 @@ su -c '/data/adb/box_bll/scripts/net.inotify w'
 | `/dev/.surfing/iptables_disabled` | 规则已完整关闭标记 |
 | `/dev/.surfing/wifi_bypassed` | 当前处于网络旁路状态 |
 | `/dev/.surfing/net.addr.sig` | 本地地址指纹 |
-| `/dev/.surfing/ipv6_disabled` | IPv6 协议栈被禁用标记 |
-| `/dev/.surfing/ipv6_disabled_ifaces` | 被禁用的 IPv6 接口列表 |
-| `/dev/.surfing/ipv6_filter_fwd` | IPv6 转发过滤状态 |
+| `/dev/.surfing/ipv6_disabled_ifaces` | 当前被禁用 IPv6 的接口列表 |
 | `/dev/.surfing/iptables.repair_cnt` | 连续自动修复次数 |
 | `/dev/.surfing/iptables.repair_ts` | 上次自动修复时间 |
 
