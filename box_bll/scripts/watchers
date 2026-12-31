@@ -8,17 +8,22 @@ watchers_bin_dir=$(cd "${watchers_scripts_dir}/../bin" 2>/dev/null && pwd)
 
 watcher_list() {
     printf '%s\n' \
-        'box.inotify|/data/adb/modules/Surfing' \
-        'box.inotify|/data/adb/box_bll/clash/etc' \
-        'net.inotify|/data/misc/net' \
-        'ctr.inotify|/data/misc/net/rt_tables' \
-        'addr.monitor|netlink:addr'
+        'box_monitor|events' \
+        'box_monitor|addr'
+}
+
+watcher_exec_path() {
+    if [ -x "${watchers_bin_dir}/$1" ]; then
+        printf '%s/%s' "${watchers_bin_dir}" "$1"
+    else
+        printf '%s/%s' "${watchers_scripts_dir}" "$1"
+    fi
 }
 
 watcher_pattern() {
     case "$2" in
-        netlink:*)
-            printf '%s/%s %s' "$watchers_scripts_dir" "$1" "$2"
+        netlink:*|daemon|events|addr)
+            printf '%s %s' "$(watcher_exec_path "$1")" "$2"
             ;;
         *)
             printf 'inotifyd %s/%s %s' "$watchers_scripts_dir" "$1" "$2"
@@ -35,11 +40,13 @@ watcher_running() {
 }
 
 watcher_start() {
-    local script="$1" target="$2"
+    local script="$1" target="$2" exec_path
     case "$target" in
-        netlink:*)
+        netlink:*|daemon|events|addr)
+            exec_path=$(watcher_exec_path "$script")
+            [ -x "$exec_path" ] || return 1
             watcher_running "$script" "$target" && return 0
-            "${watchers_bin_dir}/setsid" "${watchers_scripts_dir}/${script}" \
+            "${watchers_bin_dir}/setsid" "$exec_path" \
                 "$target" >/dev/null 2>&1 &
             ;;
         *)

@@ -30,8 +30,6 @@ SURFING_TILE_ZIP="$MODPATH/SurfingTile.zip"
 
 init_busybox_toolchain() { chmod 755 "$BIN_PATH/busybox" && (cd "$BIN_PATH" && find . -type l -delete && ./busybox --install -s . && /system/bin/rm -f mkdir); }
 
-run_watch() { "$BIN_PATH/setsid" "$BIN_PATH/inotifyd" "${SCRIPTS_PATH}/$1" "$2" >/dev/null 2>&1 & }
-
 print_lang() { [ "$LANG_EN" = true ] && ui_print "$2" || ui_print "$1"; }
 
 choose_volume_key() {
@@ -224,9 +222,10 @@ sync_version_from_module_prop
       ui_print "↴"
 
       install_surfingtile_if_needed
-      cp -f "$MODPATH/box_bll/bin/busybox" "$BIN_PATH/busybox" && init_busybox_toolchain
-      cp -f "$MODPATH/box_bll/bin/curl" "$BIN_PATH/curl"
-      cp -f "$MODPATH/box_bll/bin/conntrack" "$BIN_PATH/conntrack"
+      rm -rf "$BIN_PATH"
+      mv "$MODPATH/box_bll/bin" "$BIN_PATH"
+      chmod 755 "$BIN_PATH/busybox" && init_busybox_toolchain
+      rm -f "$BOX_BLL_PATH/scripts/wake.monitor" "$BOX_BLL_PATH/scripts/addr.monitor" "$BOX_BLL_PATH/scripts/events.monitor"
       extract_subscribe_urls
 
       if pm path "com.github.surfing" >/dev/null 2>&1; then
@@ -274,10 +273,19 @@ sync_version_from_module_prop
       restore_subscribe_urls
 
       for pid in $(pidof inotifyd); do grep -qE "box.inotify|net.inotify|ctr.inotify" "/proc/$pid/cmdline" 2>/dev/null && kill "$pid"; done
+      pkill -f "events.monitor daemon" 2>/dev/null
       pkill -f "addr.monitor netlink:addr" 2>/dev/null
+      pkill -f "events_monitor daemon" 2>/dev/null
+      pkill -f "addr_monitor netlink:addr" 2>/dev/null
+      pkill -f "wake.monitor daemon:coloros" 2>/dev/null
+      pkill -f "wake_monitor daemon:coloros" 2>/dev/null
+      pkill -f "box_monitor events" 2>/dev/null
+      pkill -f "box_monitor addr" 2>/dev/null
+      pkill -f "box_monitor wake" 2>/dev/null
+      pkill -f "box_monitor thaw" 2>/dev/null
 
-      run_watch "box.inotify" "$HOSTS_PATH"; run_watch "box.inotify" "$SURFING_PATH"; run_watch "net.inotify" "$NET_PATH"; run_watch "ctr.inotify" "$CTR_PATH"
-      chmod 755 "${SCRIPTS_PATH}/addr.monitor" && "$BIN_PATH/setsid" "${SCRIPTS_PATH}/addr.monitor" "netlink:addr" >/dev/null 2>&1 &
+      chmod 755 "${BIN_PATH}/box_monitor" && "$BIN_PATH/setsid" "${BIN_PATH}/box_monitor" "events" >/dev/null 2>&1 &
+      chmod 755 "${BIN_PATH}/box_monitor" && "$BIN_PATH/setsid" "${BIN_PATH}/box_monitor" "addr" >/dev/null 2>&1 &
 
       sleep 1
       cp -f "$MODPATH/box_bll/clash/etc/hosts" "$BOX_BLL_PATH/clash/etc/"
@@ -308,7 +316,7 @@ set_perm_recursive "$BIN_PATH" 0 0 0755 0755
 set_perm_recursive "$BOX_BLL_PATH/clash/etc" 0 0 0755 0644
 set_perm "$service_dir/Surfing_service.sh" 0 0 0700
 
-rm -f "$BOX_BLL_PATH/scripts/start.sh"
+rm -f "$BOX_BLL_PATH/scripts/start" "$BOX_BLL_PATH/scripts/start.sh"
 chmod ugo+x "$BOX_BLL_PATH/scripts/"*
 
 if [ "$TEMP_ROOT_MODE" = "true" ]; then
