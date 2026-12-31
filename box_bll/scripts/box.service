@@ -36,6 +36,76 @@ log() {
     esac
 }
 
+thaw_monitor_pids() {
+    pgrep -f "${box_path}/bin/box_monitor thaw" 2>/dev/null
+}
+
+thaw_monitor_supported() {
+    [ -x "${box_path}/bin/box_monitor" ] || return 1
+    [ -d /sys/fs/cgroup/apps ] || return 1
+    case "$(getprop ro.product.brand 2>/dev/null | tr '[:upper:]' '[:lower:]')" in
+        oppo|oneplus|realme|oplus) return 0 ;;
+    esac
+    [ -n "$(getprop ro.build.version.oplusrom 2>/dev/null)" ]
+}
+
+start_thaw_monitor() {
+    local pids
+    thaw_monitor_supported || return 0
+    pids=$(thaw_monitor_pids)
+    if [ -n "${pids}" ]; then
+        log Info "ColorOS thaw 已在运行 (PID: ${pids})."
+        return 0
+    fi
+    rm -f "${state_dir}/thaw_monitor.pid" 2>/dev/null
+    log Info "正在启动 ColorOS thaw."
+    if [ -x "${box_path}/bin/setsid" ]; then
+        "${box_path}/bin/setsid" "${box_path}/bin/box_monitor" thaw >/dev/null 2>&1 < /dev/null &
+    else
+        nohup "${box_path}/bin/box_monitor" thaw >/dev/null 2>&1 < /dev/null &
+    fi
+    sleep 0.2
+    pids=$(thaw_monitor_pids)
+    if [ -n "${pids}" ]; then
+        log Info "ColorOS thaw 已启动 (PID: ${pids})."
+    else
+        log Warn "ColorOS thaw 未能启动."
+    fi
+    return 0
+}
+
+stop_thaw_monitor() {
+    local pid_file="${state_dir}/thaw_monitor.pid" pid="" waited=0 pids=""
+    [ -f "${pid_file}" ] && read -r pid < "${pid_file}" 2>/dev/null
+    pids=$(thaw_monitor_pids)
+    if [ -z "${pid}" ] && [ -z "${pids}" ]; then
+        rm -f "${pid_file}" 2>/dev/null
+        return 0
+    fi
+    log Warn "正在停止 ColorOS thaw."
+    if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+        kill "${pid}" 2>/dev/null
+    elif [ -n "${pids}" ]; then
+        kill ${pids} 2>/dev/null
+    fi
+    while [ -n "$(thaw_monitor_pids)" ] && [ "${waited}" -lt 20 ]; do
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+    pids=$(thaw_monitor_pids)
+    if [ -n "${pids}" ]; then
+        kill -9 ${pids} 2>/dev/null
+        sleep 0.1
+    fi
+    rm -f "${pid_file}" 2>/dev/null
+    if [ -n "$(thaw_monitor_pids)" ]; then
+        log Error "ColorOS thaw 停止失败."
+        return 1
+    fi
+    log Info "ColorOS thaw 已停止."
+    return 0
+}
+
 start_lockdir="${state_dir}/service.start.lock.d"
 
 start_lock() {
@@ -245,6 +315,7 @@ case "$1" in
         bin_pid=$(get_bin_pid)
         if [ -n "${bin_pid}" ]; then
             log Info "${bin_name} 核心已在后台稳健运行 (PID: ${bin_pid})."
+            start_thaw_monitor
             exit 0
         fi
 
@@ -256,6 +327,7 @@ case "$1" in
         bin_pid=$(get_bin_pid)
         if [ -n "${bin_pid}" ]; then
             log Info "${bin_name} 核心已在后台稳健运行 (PID: ${bin_pid})."
+            start_thaw_monitor
             exit 0
         fi
 
@@ -273,9 +345,14 @@ case "$1" in
         else
             wait_bin_listen 50 || exit 1
         fi
+        start_thaw_monitor
         ;;
     stop)
-        stop_service || exit 1
+        if ! stop_service; then
+            stop_thaw_monitor
+            exit 1
+        fi
+        stop_thaw_monitor || exit 1
         "${scripts_dir}/box.iptables" tun_forward_disable
         exit 0
         ;;
