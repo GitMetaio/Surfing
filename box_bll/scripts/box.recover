@@ -1,0 +1,265 @@
+#!/system/bin/sh
+
+mode="${1:-full}"
+
+if [ "${SURFING_RECOVER_SHELL:-}" != "mksh" ]; then
+    export SURFING_RECOVER_SHELL=mksh
+    exec /system/bin/sh "$0" "$@"
+fi
+
+export PATH="/data/adb/box_bll/bin:$PATH"
+
+scripts=$(realpath "$0")
+scripts_dir=$(dirname "${scripts}")
+[ -f "${scripts_dir}/box.config" ] && . "${scripts_dir}/box.config"
+
+state_dir="${state_dir:-/dev/.surfing}"
+box_path="${box_path:-/data/adb/box_bll}"
+run_path="${run_path:-${box_path}/run}"
+bin_dir="${box_path}/bin"
+module_dir="/data/adb/modules/Surfing"
+service_script="${scripts_dir}/box.service"
+iptables_script="${scripts_dir}/box.iptables"
+hosts_path="${box_path}/clash/etc"
+hosts_file="${hosts_path}/hosts"
+system_hosts="/system/etc/hosts"
+
+export TZ=Asia/Shanghai
+run_log="${run_path}/run.log"
+err_log="${run_path}/run_error.log"
+
+. "${scripts_dir}/box.session"
+
+WATCHERS_LIB_ONLY=1
+. "${scripts_dir}/box.watchers"
+unset WATCHERS_LIB_ONLY
+
+/system/bin/mkdir -p "$state_dir" "$run_path" 2>/dev/null
+chmod 700 "$state_dir" 2>/dev/null
+
+log() {
+    local now level msg
+    now=$(date +"[%Y-%m-%d %H:%M:%S %Z]")
+    level="$1"
+    shift
+    msg="$*"
+    printf '%s [%s]: %s\n' "$now" "$level" "$msg" >> "$run_log" 2>/dev/null
+}
+
+lock_dir="${state_dir}/recovery.lock.d"
+
+acquire_lock() {
+    local max_wait="$1" waited=0 owner=""
+    while ! mkdir "$lock_dir" 2>/dev/null; do
+        owner=$(cat "${lock_dir}/pid" 2>/dev/null)
+        if [ -n "$owner" ] && [ -d "/proc/${owner}" ] && \
+           tr '\0' ' ' < "/proc/${owner}/cmdline" 2>/dev/null | grep -q "box.recover"; then
+            if [ "$waited" -ge "$max_wait" ]; then
+                return 1
+            fi
+        else
+            rm -rf "$lock_dir" 2>/dev/null
+            continue
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    echo $$ > "${lock_dir}/pid" 2>/dev/null
+    return 0
+}
+
+cleanup_lock() {
+    rm -rf "$lock_dir" 2>/dev/null
+}
+
+wait_for_boot() {
+    local waited=0
+    while [ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ]; do
+        sleep 1
+        waited=$((waited + 1))
+        [ "$waited" -ge 120 ] && return 1
+    done
+
+    waited=0
+    while [ -z "$(pidof system_server 2>/dev/null)" ]; do
+        sleep 1
+        waited=$((waited + 1))
+        [ "$waited" -ge 60 ] && return 1
+    done
+
+    waited=0
+    while [ -z "$(pidof netd 2>/dev/null)" ]; do
+        sleep 1
+        waited=$((waited + 1))
+        [ "$waited" -ge 30 ] && break
+    done
+    return 0
+}
+
+wait_for_netd() {
+    local waited=0
+    while [ -z "$(pidof netd 2>/dev/null)" ]; do
+        sleep 1
+        waited=$((waited + 1))
+        [ "$waited" -ge 20 ] && return 1
+    done
+    return 0
+}
+
+stop_by_pattern() {
+    local pattern="$1" pids="" waited=0
+    pids=$(pgrep -f "$pattern" 2>/dev/null)
+    [ -n "$pids" ] || return 0
+    kill $pids 2>/dev/null
+    while [ -n "$(pgrep -f "$pattern" 2>/dev/null)" ] && [ "$waited" -lt 20 ]; do
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+    pids=$(pgrep -f "$pattern" 2>/dev/null)
+    [ -n "$pids" ] && kill -9 $pids 2>/dev/null
+    return 0
+}
+
+start_monitors() {
+    watcher_start_all
+}
+
+wake_app() {
+    (
+        sleep 1
+        while true; do
+            if ! pm path com.github.surfing >/dev/null 2>&1; then
+                break
+            fi
+            if service list 2>/dev/null | grep -q "activity"; then
+                if am broadcast -a com.github.surfing.ACTION_WAKEUP_CLASH \
+                    -n com.github.surfing/com.github.surfing.service.BootReceiver \
+                    -f 0x01000020 2>&1 | grep -q "Broadcast completed"; then
+                    break
+                fi
+            fi
+            sleep 3
+        done
+    ) &
+}
+
+cleanup_transient_state() {
+    rm -f "${state_dir}"/iptables* \
+          "${state_dir}"/ipv6_* \
+          "${state_dir}"/wifi_bypassed \
+          "${state_dir}"/last_wifi_state \
+          "${state_dir}"/last_check_time \
+          "${state_dir}"/linkclear.lock \
+          "${state_dir}"/rules_add.lock \
+          "${state_dir}"/net.addr.sig \
+          "${state_dir}"/hosts_inotify.lock \
+          "${state_dir}"/boot_stable.flag \
+          "${state_dir}"/events_monitor.flock \
+          "${state_dir}"/addr_monitor.flock \
+          "${state_dir}"/thaw_monitor.flock \
+          "${state_dir}"/thaw_monitor.pid \
+          "${state_dir}"/wake_monitor.flock \
+          "${state_dir}"/wake_monitor.pid 2>/dev/null
+    rm -rf "${state_dir}"/service.lock.d \
+           "${state_dir}"/service.start.lock.d \
+           "${state_dir}"/iptables.lock.d \
+           "${state_dir}"/repair.lock.d 2>/dev/null
+}
+
+restore_hosts_mount() {
+    umount -l "$system_hosts" 2>/dev/null
+    if [ -f "$hosts_file" ]; then
+        mount -o bind "$hosts_file" "$system_hosts" 2>/dev/null
+    fi
+}
+
+run_netd_recovery() {
+    wait_for_netd || { log Warn "netd 恢复等待超时，跳过规则修复."; return 0; }
+    sleep 1
+    if [ -f "${module_dir}/disable" ] || [ -f "${box_path}/manual" ] || [ -f "${state_dir}/iptables_disabled" ]; then
+        return 0
+    fi
+    [ -n "$(pidof "${bin_name}" 2>/dev/null)" ] || return 0
+
+    if ! "$iptables_script" check-fast >> "$run_log" 2>> "$err_log"; then
+        log Warn "netd 变化后检测到规则缺失，开始修复."
+        rm -f "${state_dir}/iptables.repair_ts" "${state_dir}/iptables.repair_cnt" 2>/dev/null
+        "$iptables_script" repair >> "$run_log" 2>> "$err_log" || true
+    fi
+}
+
+run_full_recovery() {
+    wait_for_boot || { log Warn "软重启后等待系统就绪超时，恢复中止."; return 1; }
+
+    current_token=$(framework_session_token)
+    if [ -f "${state_dir}/recovered.session" ] &&
+       [ "$(head -n 1 "${state_dir}/recovered.session" 2>/dev/null)" = "$current_token" ]; then
+        log Info "当前 framework 会话已完成恢复，跳过重复执行."
+        return 0
+    fi
+
+    if [ -f "${box_path}/manual" ]; then
+        log Info "manual 模式，跳过自动恢复服务和规则."
+        start_monitors
+        write_session_marker
+        current_token=$(framework_session_token)
+        printf '%s\n' "$current_token" > "${state_dir}/recovered.session" 2>/dev/null
+        return 0
+    fi
+
+    log Warn "检测到软重启，开始完整恢复模块服务和规则."
+
+    if [ -x "$service_script" ]; then
+        "$service_script" stop >> "$run_log" 2>> "$err_log" || true
+    fi
+
+    watcher_stop_all
+    stop_by_pattern "${bin_dir}/box_monitor [t]haw"
+    stop_by_pattern "${scripts_dir}/[b]ox.event"
+    stop_by_pattern "${scripts_dir}/[n]et.event"
+    stop_by_pattern "${scripts_dir}/[n]et.control"
+    stop_by_pattern "${scripts_dir}/[b]ox.iptables"
+    stop_by_pattern "${scripts_dir}/[b]ox.service"
+    stop_by_pattern "${scripts_dir}/[b]ox.boot"
+
+    cleanup_transient_state
+    restore_hosts_mount
+
+    start_monitors
+
+    if [ ! -f "$module_dir/disable" ] && [ ! -f "${box_path}/manual" ]; then
+        if "$service_script" start >> "$run_log" 2>> "$err_log"; then
+            "$iptables_script" enable >> "$run_log" 2>> "$err_log" || \
+                log Error "软重启恢复时重建防火墙规则失败."
+        else
+            log Error "软重启恢复时启动核心失败."
+        fi
+    elif [ -f "$module_dir/disable" ]; then
+        "$iptables_script" disable >> "$run_log" 2>> "$err_log" || true
+    fi
+
+    wake_app
+    find "${hosts_path}/" -type d -exec chmod 755 {} \; -o -type f -exec chmod 644 {} \; 2>/dev/null
+
+    write_session_marker
+    current_token=$(framework_session_token)
+    printf '%s\n' "$current_token" > "${state_dir}/recovered.session" 2>/dev/null
+    log Info "软重启恢复完成 (session=${current_token})."
+    return 0
+}
+
+case "$mode" in
+    netd)
+        acquire_lock 10 || { log Info "已有恢复流程运行，跳过 netd 恢复."; exit 0; }
+        trap 'cleanup_lock' 0 1 2 15
+        run_netd_recovery
+        ;;
+    full|*)
+        acquire_lock 120 || { log Warn "等待恢复锁超时，放弃本次恢复."; exit 1; }
+        trap 'cleanup_lock' 0 1 2 15
+        run_full_recovery
+        rc=$?
+        cleanup_lock
+        exit $rc
+        ;;
+esac

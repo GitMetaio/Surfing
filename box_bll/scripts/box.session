@@ -1,0 +1,34 @@
+#!/system/bin/sh
+
+SESSION_MARKER="/dev/.surf_svc_boot"
+
+framework_session_token() {
+    local pid="" start="" boot_id=""
+    boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+    pid=$(pidof system_server 2>/dev/null | awk '{print $1}')
+    [ -n "$pid" ] || pid=$(pidof zygote64 2>/dev/null | awk '{print $1}')
+    [ -n "$pid" ] || pid=$(pidof zygote 2>/dev/null | awk '{print $1}')
+    if [ -z "$pid" ]; then
+        printf 'pending:%s\n' "${boot_id:-unknown}"
+        return 0
+    fi
+    start=$(awk '{print $22}' "/proc/${pid}/stat" 2>/dev/null)
+    [ -n "$start" ] || start=0
+    printf '%s:%s:%s\n' "${boot_id:-unknown}" "$pid" "$start"
+}
+
+framework_session_ready() {
+    case "$(framework_session_token)" in
+        pending:*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+read_session_marker() {
+    [ -f "$SESSION_MARKER" ] || return 1
+    head -n 1 "$SESSION_MARKER" 2>/dev/null
+}
+
+write_session_marker() {
+    framework_session_token > "$SESSION_MARKER" 2>/dev/null
+}

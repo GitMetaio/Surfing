@@ -5,11 +5,6 @@ if [ "${SURFING_SERVICE_SHELL:-}" != "mksh" ]; then
     exec /system/bin/sh "$0" "$@"
 fi
 
-if [ "${1:-}" != "--now" ] && [ -f /dev/.surf_svc_boot ]; then
-    exit 0
-fi
-: > /dev/.surf_svc_boot
-
 export PATH="/data/adb/box_bll/bin:$PATH"
 
 BASE_MODULES_DIR="/data/adb/modules"
@@ -20,9 +15,33 @@ BIN_DIR="/data/adb/box_bll/bin"
 
 [ -f "${SCRIPTS_DIR}/box.config" ] && . "${SCRIPTS_DIR}/box.config"
 state_dir="${state_dir:-/dev/.surfing}"
+. "${SCRIPTS_DIR}/box.session"
 WATCHERS_LIB_ONLY=1
 . "${SCRIPTS_DIR}/box.watchers"
 unset WATCHERS_LIB_ONLY
+
+session_token="$(framework_session_token)"
+old_session="$(read_session_marker 2>/dev/null)"
+if [ "${1:-}" != "--now" ] && [ -n "$old_session" ]; then
+    if [ "$old_session" = "$session_token" ]; then
+        exit 0
+    fi
+    case "$old_session" in
+        pending:*)
+            old_boot="${old_session#pending:}"
+            new_boot="${session_token%%:*}"
+            [ "$old_boot" = "$new_boot" ] && exit 0
+            ;;
+    esac
+    write_session_marker
+    if [ -x "${BIN_DIR}/setsid" ]; then
+        "${BIN_DIR}/setsid" "${SCRIPTS_DIR}/box.recover" full >/dev/null 2>&1 < /dev/null &
+    else
+        nohup "${SCRIPTS_DIR}/box.recover" full >/dev/null 2>&1 < /dev/null &
+    fi
+    exit 0
+fi
+write_session_marker
 
 (
 until [ "$(getprop sys.boot_completed)" = "1" ]; do
