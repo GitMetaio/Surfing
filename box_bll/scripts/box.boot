@@ -8,6 +8,7 @@ module_dir="/data/adb/modules/Surfing"
 scripts=$(realpath "$0")
 scripts_dir=$(dirname "${scripts}")
 source "${scripts_dir}/box.config"
+. "${scripts_dir}/box.session"
 /system/bin/mkdir -p "${run_path}"
 
 wait_until_login() {
@@ -26,6 +27,7 @@ wait_until_login() {
   done
 }
 wait_until_login
+write_session_marker
 
 if [ ! -f "${box_path}/manual" ] && [ ! -f "${module_dir}/disable" ]; then
   mv "${run_path}/run.log" "${run_path}/run.log.bak" 2>/dev/null

@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <libgen.h>
@@ -12,6 +13,7 @@
 #include <sys/file.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -31,6 +33,9 @@
 #endif
 
 #define WATCH_RETRY_MS 1000
+#define SESSION_RETRY_MS 1000
+#define SESSION_FALLBACK_POLL_MS 5000
+#define SESSION_DEBOUNCE_MS 500
 
 enum target_id {
     TARGET_MODULE = 0,
@@ -63,6 +68,29 @@ static char g_box_path[PATH_MAX] = "/data/adb/box_bll";
 static char g_state_dir[PATH_MAX] = "/dev/.surfing";
 
 static watch_target_t g_targets[TARGET_COUNT];
+
+typedef struct {
+    const char *name;
+    int full_recovery;
+    pid_t pid;
+    unsigned long long start_time;
+    int pidfd;
+    int found;
+    int fallback;
+} session_watch_t;
+
+static session_watch_t g_session_watches[] = {
+    { .name = "system_server", .full_recovery = 1, .pidfd = -1 },
+    { .name = "netd", .full_recovery = 0, .pidfd = -1 },
+};
+#define SESSION_WATCH_COUNT (sizeof(g_session_watches) / sizeof(g_session_watches[0]))
+
+static pid_t g_recovery_child = -1;
+static int g_session_pending_full = 0;
+static int g_session_pending_net = 0;
+static long long g_session_deadline_ms = 0;
+static long long g_session_arm_at = 0;
+static long long g_session_fallback_at = 0;
 
 static void on_signal(int sig) {
     (void)sig;
@@ -420,6 +448,199 @@ static void init_targets(void) {
     };
 }
 
+static int is_pid_name(const char *s) {
+    if (!s || !s[0]) return 0;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return 0;
+    }
+    return 1;
+}
+
+static int read_proc_comm(pid_t pid, char *out, size_t out_size) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/comm", (int)pid);
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    if (!fgets(out, (int)out_size, f)) {
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+    size_t len = strlen(out);
+    while (len > 0 && (out[len - 1] == '\n' || out[len - 1] == '\r')) {
+        out[--len] = '\0';
+    }
+    return 0;
+}
+
+static int read_proc_start_time(pid_t pid, unsigned long long *out) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    char buf[1024];
+    if (!fgets(buf, sizeof(buf), f)) {
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+
+    char *rparen = strrchr(buf, ')');
+    if (!rparen) return -1;
+    char *saveptr = NULL;
+    char *token = NULL;
+    for (int idx = 0; idx <= 19; idx++) {
+        token = strtok_r(idx == 0 ? rparen + 1 : NULL, " ", &saveptr);
+        if (!token) return -1;
+    }
+    char *end = NULL;
+    unsigned long long value = strtoull(token, &end, 10);
+    if (!end || end == token) return -1;
+    *out = value;
+    return 0;
+}
+
+static int read_proc_cmdline_arg0(pid_t pid, char *out, size_t out_size) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/cmdline", (int)pid);
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    size_t n = fread(out, 1, out_size - 1, f);
+    fclose(f);
+    if (n == 0) return -1;
+    out[n] = '\0';
+    if (strnlen(out, n) == 0) return -1;
+    return 0;
+}
+
+static int proc_matches_name(pid_t pid, const char *name) {
+    char arg[256];
+    if (read_proc_cmdline_arg0(pid, arg, sizeof(arg)) == 0) {
+        char *base = strrchr(arg, '/');
+        base = base ? base + 1 : arg;
+        if (strcmp(base, name) == 0) return 1;
+    }
+
+    char comm[64];
+    if (read_proc_comm(pid, comm, sizeof(comm)) == 0 && strcmp(comm, name) == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+static pid_t find_proc_pid_by_comm(const char *name, unsigned long long *start_time) {
+    DIR *dir = opendir("/proc");
+    if (!dir) return 0;
+
+    pid_t found = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir))) {
+        if (!is_pid_name(entry->d_name)) continue;
+        pid_t pid = (pid_t)atoi(entry->d_name);
+        if (pid <= 0) continue;
+        if (!proc_matches_name(pid, name)) continue;
+
+        unsigned long long start = 0;
+        if (read_proc_start_time(pid, &start) != 0) continue;
+        if (start_time) *start_time = start;
+        found = pid;
+        break;
+    }
+    closedir(dir);
+    return found;
+}
+
+static int open_pidfd(pid_t pid) {
+#if defined(SYS_pidfd_open)
+    return (int)syscall(SYS_pidfd_open, pid, 0);
+#elif defined(__NR_pidfd_open)
+    return (int)syscall(__NR_pidfd_open, pid, 0);
+#else
+    return (int)syscall(434, pid, 0);
+#endif
+}
+
+static int arm_session_watch(session_watch_t *watch) {
+    if (watch->found) return 0;
+    unsigned long long start = 0;
+    pid_t pid = find_proc_pid_by_comm(watch->name, &start);
+    if (pid <= 0) return -1;
+
+    int fd = open_pidfd(pid);
+    watch->pid = pid;
+    watch->start_time = start;
+    watch->pidfd = fd;
+    watch->fallback = (fd < 0);
+    watch->found = 1;
+    return 0;
+}
+
+static int session_proc_alive(const session_watch_t *watch) {
+    unsigned long long start = 0;
+    if (read_proc_start_time(watch->pid, &start) != 0) return 0;
+    return start == watch->start_time;
+}
+
+static void clear_session_watch(session_watch_t *watch) {
+    if (watch->pidfd >= 0) close(watch->pidfd);
+    watch->pidfd = -1;
+    watch->pid = 0;
+    watch->start_time = 0;
+    watch->found = 0;
+    watch->fallback = 0;
+}
+
+static void note_session_exit(size_t idx) {
+    session_watch_t *watch = &g_session_watches[idx];
+    if (!watch->found) return;
+    clear_session_watch(watch);
+    if (watch->full_recovery) {
+        g_session_pending_full = 1;
+        g_session_pending_net = 0;
+    } else if (!g_session_pending_full) {
+        g_session_pending_net = 1;
+    }
+    long long now = now_ms();
+    g_session_deadline_ms = now + SESSION_DEBOUNCE_MS;
+    g_session_arm_at = now + SESSION_RETRY_MS;
+    g_session_fallback_at = 0;
+}
+
+static pid_t spawn_recovery(const char *mode) {
+    pid_t pid = fork();
+    if (pid != 0) return pid;
+
+    setsid();
+    signal(SIGTERM, SIG_DFL);
+    signal(SIGINT, SIG_DFL);
+    signal(SIGHUP, SIG_DFL);
+
+    int devnull = open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+        dup2(devnull, STDIN_FILENO);
+        dup2(devnull, STDOUT_FILENO);
+        dup2(devnull, STDERR_FILENO);
+        if (devnull > STDERR_FILENO) close(devnull);
+    }
+
+    char script[PATH_MAX];
+    snprintf(script, sizeof(script), "%s/box.recover", g_scripts_dir);
+    char *argv[3];
+    argv[0] = script;
+    argv[1] = (char *)mode;
+    argv[2] = NULL;
+    execv(script, argv);
+    _exit(127);
+}
+
+static void reap_recovery_child(void) {
+    if (g_recovery_child <= 0) return;
+    int status = 0;
+    if (waitpid(g_recovery_child, &status, WNOHANG) == g_recovery_child) {
+        g_recovery_child = -1;
+    }
+}
+
 int box_events_main(void) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -447,9 +668,12 @@ int box_events_main(void) {
     int missing = 0;
     ensure_watches(inotify_fd, &missing);
     long long next_watch_retry = now_ms() + WATCH_RETRY_MS;
+    g_session_arm_at = 0;
+    g_session_fallback_at = 0;
 
     while (!g_stop) {
         reap_children();
+        reap_recovery_child();
 
         long long now = now_ms();
         for (int i = 0; i < TARGET_COUNT; i++) {
@@ -459,6 +683,67 @@ int box_events_main(void) {
                 if (spawn_handler(target) < 0) {
                     target->pending = 1;
                     target->deadline_ms = now + WATCH_RETRY_MS;
+                }
+            }
+        }
+
+        if (g_session_arm_at >= 0 && now >= g_session_arm_at) {
+            int session_missing = 0;
+            for (size_t i = 0; i < SESSION_WATCH_COUNT; i++) {
+                if (!g_session_watches[i].found &&
+                    arm_session_watch(&g_session_watches[i]) != 0) {
+                    session_missing = 1;
+                }
+            }
+            g_session_arm_at = session_missing ? now + SESSION_RETRY_MS : -1;
+        }
+
+        int session_fallback_armed = 0;
+        for (size_t i = 0; i < SESSION_WATCH_COUNT; i++) {
+            if (g_session_watches[i].found && g_session_watches[i].fallback) {
+                session_fallback_armed = 1;
+                break;
+            }
+        }
+        if (session_fallback_armed) {
+            if (g_session_fallback_at <= 0) {
+                g_session_fallback_at = now + SESSION_FALLBACK_POLL_MS;
+            }
+            if (now >= g_session_fallback_at) {
+                for (size_t i = 0; i < SESSION_WATCH_COUNT; i++) {
+                    session_watch_t *watch = &g_session_watches[i];
+                    if (watch->found && watch->fallback && !session_proc_alive(watch)) {
+                        note_session_exit(i);
+                    }
+                }
+                g_session_fallback_at = now + SESSION_FALLBACK_POLL_MS;
+            }
+        } else {
+            g_session_fallback_at = 0;
+        }
+
+        if ((g_session_pending_full || g_session_pending_net) && now >= g_session_deadline_ms) {
+            if (g_session_pending_full) {
+                pid_t recovery = spawn_recovery("full");
+                if (recovery >= 0) {
+                    g_session_pending_full = 0;
+                    g_session_pending_net = 0;
+                    g_stop = 1;
+                } else {
+                    g_session_deadline_ms = now + SESSION_RETRY_MS;
+                }
+            } else if (g_session_pending_net) {
+                if (g_recovery_child > 0) {
+                    g_session_deadline_ms = now + 200;
+                } else {
+                    pid_t recovery = spawn_recovery("netd");
+                    if (recovery >= 0) {
+                        g_recovery_child = recovery;
+                        g_session_pending_net = 0;
+                        g_session_arm_at = now + SESSION_RETRY_MS;
+                    } else {
+                        g_session_deadline_ms = now + SESSION_RETRY_MS;
+                    }
                 }
             }
         }
@@ -486,25 +771,69 @@ int box_events_main(void) {
             }
         }
         if (any_child_running() && (timeout < 0 || timeout > 100)) timeout = 100;
+        if (g_recovery_child > 0 && (timeout < 0 || timeout > 100)) timeout = 100;
         if (need_retry && (timeout < 0 || timeout > WATCH_RETRY_MS)) timeout = WATCH_RETRY_MS;
 
-        struct pollfd pfd = {
-            .fd = inotify_fd,
-            .events = POLLIN,
-        };
-        int rc = poll(&pfd, 1, timeout);
+        if (g_session_arm_at >= 0) {
+            long long left = g_session_arm_at - now_ms();
+            if (left < 0) left = 0;
+            if (left > SESSION_RETRY_MS) left = SESSION_RETRY_MS;
+            if (timeout < 0 || left < timeout) timeout = (int)left;
+        }
+        if (g_session_fallback_at > 0) {
+            long long left = g_session_fallback_at - now_ms();
+            if (left < 0) left = 0;
+            if (left > SESSION_FALLBACK_POLL_MS) left = SESSION_FALLBACK_POLL_MS;
+            if (timeout < 0 || left < timeout) timeout = (int)left;
+        }
+        if (g_session_pending_full || g_session_pending_net) {
+            long long left = g_session_deadline_ms - now_ms();
+            if (left < 0) left = 0;
+            if (left > 1000) left = 1000;
+            if (timeout < 0 || left < timeout) timeout = (int)left;
+        }
+
+        struct pollfd pfds[1 + SESSION_WATCH_COUNT];
+        int session_poll_idx[SESSION_WATCH_COUNT];
+        for (size_t i = 0; i < SESSION_WATCH_COUNT; i++) session_poll_idx[i] = -1;
+        int nfds = 0;
+        pfds[nfds].fd = inotify_fd;
+        pfds[nfds].events = POLLIN;
+        pfds[nfds].revents = 0;
+        int inotify_idx = nfds++;
+        for (size_t i = 0; i < SESSION_WATCH_COUNT; i++) {
+            if (g_session_watches[i].found && g_session_watches[i].pidfd >= 0) {
+                session_poll_idx[i] = nfds;
+                pfds[nfds].fd = g_session_watches[i].pidfd;
+                pfds[nfds].events = POLLIN;
+                pfds[nfds].revents = 0;
+                nfds++;
+            }
+        }
+
+        int rc = poll(pfds, (nfds_t)nfds, timeout);
         if (rc < 0) {
             if (errno == EINTR) continue;
             break;
         }
         if (rc > 0) {
-            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) break;
-            if (pfd.revents & POLLIN) {
+            if (pfds[inotify_idx].revents & (POLLERR | POLLHUP | POLLNVAL)) break;
+            if (pfds[inotify_idx].revents & POLLIN) {
                 if (handle_inotify(inotify_fd) < 0) break;
+            }
+            for (size_t i = 0; i < SESSION_WATCH_COUNT; i++) {
+                int idx = session_poll_idx[i];
+                if (idx >= 0 &&
+                    (pfds[idx].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+                    note_session_exit(i);
+                }
             }
         }
     }
 
+    for (size_t i = 0; i < SESSION_WATCH_COUNT; i++) {
+        clear_session_watch(&g_session_watches[i]);
+    }
     if (has_pending_work()) {
         for (int i = 0; i < TARGET_COUNT; i++) {
             if (g_targets[i].child > 0) {
