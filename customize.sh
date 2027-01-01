@@ -226,6 +226,8 @@ sync_version_from_module_prop
       mv "$MODPATH/box_bll/bin" "$BIN_PATH"
       chmod 755 "$BIN_PATH/busybox" && init_busybox_toolchain
       rm -f "$BOX_BLL_PATH/scripts/wake.monitor" "$BOX_BLL_PATH/scripts/addr.monitor" "$BOX_BLL_PATH/scripts/events.monitor"
+      rm -f "$BOX_BLL_PATH/scripts/box.inotify" "$BOX_BLL_PATH/scripts/net.inotify" "$BOX_BLL_PATH/scripts/ctr.inotify"
+      rm -f "$BOX_BLL_PATH/scripts/watchers"
       extract_subscribe_urls
 
       if pm path "com.github.surfing" >/dev/null 2>&1; then
@@ -272,7 +274,7 @@ sync_version_from_module_prop
 
       restore_subscribe_urls
 
-      for pid in $(pidof inotifyd); do grep -qE "box.inotify|net.inotify|ctr.inotify" "/proc/$pid/cmdline" 2>/dev/null && kill "$pid"; done
+      for pid in $(pidof inotifyd); do grep -qE "box.inotify|net.inotify|ctr.inotify|box.event|net.event|net.control" "/proc/$pid/cmdline" 2>/dev/null && kill "$pid"; done
       pkill -f "events.monitor daemon" 2>/dev/null
       pkill -f "addr.monitor netlink:addr" 2>/dev/null
       pkill -f "events_monitor daemon" 2>/dev/null

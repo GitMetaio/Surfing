@@ -20,6 +20,9 @@ BIN_DIR="/data/adb/box_bll/bin"
 
 [ -f "${SCRIPTS_DIR}/box.config" ] && . "${SCRIPTS_DIR}/box.config"
 state_dir="${state_dir:-/dev/.surfing}"
+WATCHERS_LIB_ONLY=1
+. "${SCRIPTS_DIR}/box.watchers"
+unset WATCHERS_LIB_ONLY
 
 (
 until [ "$(getprop sys.boot_completed)" = "1" ]; do
@@ -41,22 +44,8 @@ if [ -f "$HOSTS_FILE" ]; then
 fi
 
 sleep 1
-pkill -f "${BIN_DIR}/box_monitor events" > /dev/null 2>&1
-sleep 0.2
-nohup "${BIN_DIR}/box_monitor" "events" > /dev/null 2>&1 &
-
-(
-NET_DIR="/data/misc/net"
-CTR_FILE="/data/misc/net/rt_tables"
-
-while [ ! -f "$CTR_FILE" ]; do
-  sleep 3
-done
-
-pkill -f "${BIN_DIR}/box_monitor addr" > /dev/null 2>&1
-sleep 0.2
-nohup "${BIN_DIR}/box_monitor" "addr" > /dev/null 2>&1 &
-) &
+watcher_stop_all
+watcher_start_all
 
 delete_op_coloros16_fw_rules() {
     brand=$(getprop ro.product.brand | tr '[:upper:]' '[:lower:]')

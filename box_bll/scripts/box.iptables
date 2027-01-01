@@ -1340,25 +1340,27 @@ chmod 700 "${state_dir}" 2>/dev/null
 ipv6_disabled_ifaces="${state_dir}/ipv6_disabled_ifaces"
 
 sync_local_ips_legacy() {
-  ${SYS_IP} -4 a | awk '/inet/ {print $2}' | grep -vE "^127.0.0.1" | while read -r local_ipv4; do
-    local added=false
+  local table local_ipv4 local_ipv6
+  sync_v4_addrs=()
+  sync_v6_addrs=()
+  for local_ipv4 in $(${SYS_IP} -4 a 2>/dev/null | awk '/inet/ {print $2}' | grep -vE "^127.0.0.1"); do
+    sync_v4_addrs[${#sync_v4_addrs[@]}]="$local_ipv4"
     for table in mangle nat; do
       if ! ${SYS_IPTABLES} -w 100 -t $table -C LOCAL_IP_V4 -d "$local_ipv4" -j ACCEPT 2>/dev/null; then
-        ${SYS_IPTABLES} -w 100 -t $table -A LOCAL_IP_V4 -d "$local_ipv4" -j ACCEPT 2>/dev/null && added=true
+        ${SYS_IPTABLES} -w 100 -t $table -A LOCAL_IP_V4 -d "$local_ipv4" -j ACCEPT 2>/dev/null
       fi
     done
-    [ "$added" = true ] && log Info "已动态更新防回环地址 IPv4: $local_ipv4"
   done
-  ${SYS_IP} -6 a | awk '/inet6/ {print $2}' | grep -vE "^fe80|^::1" | while read -r local_ipv6; do
-    local added6=false
+  for local_ipv6 in $(${SYS_IP} -6 a 2>/dev/null | awk '/inet6/ {print $2}' | grep -vE "^fe80|^::1"); do
+    sync_v6_addrs[${#sync_v6_addrs[@]}]="$local_ipv6"
     if ! ${SYS_IP6TABLES} -w 100 -t mangle -C LOCAL_IP_V6 -d "$local_ipv6" -p udp ! --dport 53 -j ACCEPT 2>/dev/null; then
-      ${SYS_IP6TABLES} -w 100 -t mangle -A LOCAL_IP_V6 -d "$local_ipv6" -p udp ! --dport 53 -j ACCEPT 2>/dev/null && added6=true
+      ${SYS_IP6TABLES} -w 100 -t mangle -A LOCAL_IP_V6 -d "$local_ipv6" -p udp ! --dport 53 -j ACCEPT 2>/dev/null
     fi
     if ! ${SYS_IP6TABLES} -w 100 -t mangle -C LOCAL_IP_V6 -d "$local_ipv6" ! -p udp -j ACCEPT 2>/dev/null; then
-      ${SYS_IP6TABLES} -w 100 -t mangle -A LOCAL_IP_V6 -d "$local_ipv6" ! -p udp -j ACCEPT 2>/dev/null && added6=true
+      ${SYS_IP6TABLES} -w 100 -t mangle -A LOCAL_IP_V6 -d "$local_ipv6" ! -p udp -j ACCEPT 2>/dev/null
     fi
-    [ "$added6" = true ] && log Info "已动态更新防回环地址 IPv6: $local_ipv6"
   done
+  log Info "动态同步地址成功(IPv4: ${#sync_v4_addrs[@]}, IPv6: ${#sync_v6_addrs[@]})."
   return 0
 }
 
@@ -1378,7 +1380,7 @@ sync_local_ips() {
 
 sync_local_ips_restore() {
   local v4_mangle=false v4_nat=false v6_mangle=false
-  local v4_file v6_file ip applied=0
+  local v4_file v6_file ip
   sync_v4_addrs=()
   sync_v6_addrs=()
 
@@ -1420,7 +1422,6 @@ sync_local_ips_restore() {
       rm -f "$v4_file" "$v6_file"
       return 1
     fi
-    applied=1
   fi
 
   if [ "$v6_mangle" = "true" ]; then
@@ -1438,14 +1439,10 @@ sync_local_ips_restore() {
       rm -f "$v4_file" "$v6_file"
       return 1
     fi
-    applied=1
   fi
 
   rm -f "$v4_file" "$v6_file"
 
-  if [ "$applied" -eq 1 ]; then
-    log Info "防回环地址已同步 (IPv4: ${#sync_v4_addrs[@]}, IPv6: ${#sync_v6_addrs[@]})."
-  fi
   return 0
 }
 
@@ -1579,8 +1576,8 @@ check_rules() {
         TPROXY)
           check_hook "${SYS_IPTABLES}" mangle PREROUTING BOX_EXTERNAL || missing="${missing} mangle/PREROUTING/BOX_EXTERNAL"
           check_hook "${SYS_IPTABLES}" mangle OUTPUT BOX_LOCAL || missing="${missing} mangle/OUTPUT/BOX_LOCAL"
-          check_mark_rule "$ipcmd" || missing="${missing} ip-rule-2024"
-          check_mark_route "$ipcmd" || missing="${missing} ip-route-2024"
+          check_mark_rule "$ipcmd" || missing="${missing} ip-rule-${table_id}"
+          check_mark_route "$ipcmd" || missing="${missing} ip-route-${table_id}"
 
           check_rule "${SYS_IPTABLES}" mangle BOX_EXTERNAL -p tcp -i lo -j TPROXY --on-port "${tproxy_port}" --tproxy-mark "${mark_id}" || missing="${missing} tproxy-v4-tcp"
           check_rule "${SYS_IPTABLES}" mangle BOX_EXTERNAL -p udp -i lo -j TPROXY --on-port "${tproxy_port}" --tproxy-mark "${mark_id}" || missing="${missing} tproxy-v4-udp"
@@ -1592,8 +1589,8 @@ check_rules() {
           if [ "$check_v6" = "true" ]; then
             check_hook "${SYS_IP6TABLES}" mangle PREROUTING BOX_EXTERNAL || missing="${missing} ip6/mangle/PREROUTING/BOX_EXTERNAL"
             check_hook "${SYS_IP6TABLES}" mangle OUTPUT BOX_LOCAL || missing="${missing} ip6/mangle/OUTPUT/BOX_LOCAL"
-            check_mark_rule "$ip6cmd" || missing="${missing} ip6-rule-2024"
-            check_mark_route "$ip6cmd" || missing="${missing} ip6-route-2024"
+            check_mark_rule "$ip6cmd" || missing="${missing} ip6-rule-${table_id}"
+            check_mark_route "$ip6cmd" || missing="${missing} ip6-route-${table_id}"
             check_rule "${SYS_IP6TABLES}" mangle BOX_EXTERNAL -d "${fake_ip_range6}" -m comment --comment SURF_FAKE6 || missing="${missing} ip6-fake6-external"
             check_rule "${SYS_IP6TABLES}" mangle BOX_LOCAL -d "${fake_ip_range6}" -m comment --comment SURF_FAKE6 || missing="${missing} ip6-fake6-local"
 
@@ -1657,10 +1654,10 @@ check_rules() {
   esac
 
   if [ -n "$missing" ]; then
-    log Error "规则自检失败 (method=${method}):${missing}"
+    log Error "规则链健康检查失败 (method=${method}):${missing}"
     return 1
   fi
-  log Info "规则自检通过 (method=${method})."
+  log Info "规则链健康检查通过 (method=${method})."
   return 0
 }
 
@@ -1680,10 +1677,10 @@ check_clean() {
   check_hook "${SYS_IP6TABLES}" mangle OUTPUT CLASH_DNS_LOCAL && bad="${bad} ip6/mangle/OUTPUT/CLASH_DNS_LOCAL"
   check_hook "${SYS_IP6TABLES}" mangle PREROUTING CLASH_DNS_EXTERNAL && bad="${bad} ip6/mangle/PREROUTING/CLASH_DNS_EXTERNAL"
   check_hook "${SYS_IP6TABLES}" filter INPUT BOX_INPUT_FILTER && bad="${bad} ip6/filter/INPUT/BOX_INPUT_FILTER"
-  check_mark_rule "${SYS_IP}" && bad="${bad} ip-rule-2024"
-  check_mark_route "${SYS_IP}" && bad="${bad} ip-route-2024"
-  check_mark_rule "${SYS_IP} -6" && bad="${bad} ip6-rule-2024"
-  check_mark_route "${SYS_IP} -6" && bad="${bad} ip6-route-2024"
+  check_mark_rule "${SYS_IP}" && bad="${bad} ip-rule-${table_id}"
+  check_mark_route "${SYS_IP}" && bad="${bad} ip-route-${table_id}"
+  check_mark_rule "${SYS_IP} -6" && bad="${bad} ip6-rule-${table_id}"
+  check_mark_route "${SYS_IP} -6" && bad="${bad} ip6-route-${table_id}"
 
   check_hook "${SYS_IPTABLES}" filter OUTPUT SURF_BLOCK && bad="${bad} filter/OUTPUT/SURF_BLOCK"
   check_hook "${SYS_IP6TABLES}" filter OUTPUT SURF_BLOCK && bad="${bad} ip6/filter/OUTPUT/SURF_BLOCK"
@@ -1854,7 +1851,7 @@ iptables_unlock() {
 }
 
 spawn_ctr_refresh() {
-  ( BOX_IPTABLES_ACTIVE=1 "${scripts_dir}/ctr.inotify" w force >/dev/null 2>&1 ) &
+  ( BOX_IPTABLES_ACTIVE=1 "${scripts_dir}/net.control" w force >/dev/null 2>&1 ) &
 }
 
 cleanup_failed_enable() {
@@ -1864,7 +1861,7 @@ cleanup_failed_enable() {
     enable_ipv6
   fi
   if ! check_clean; then
-    log Error "失败回滚后仍检测到残留规则，请检查 ${audit_log}."
+    log Error "构建回滚后仍检测到残留规则，请检查 ${audit_log}."
   fi
 }
 
@@ -1884,7 +1881,7 @@ finish_enable() {
     return 0
   fi
 
-  log Error "规则构建未通过自检，执行失败回滚."
+  log Error "规则链健康检查未通过，正在回滚规则构建."
   iptables_phase failed
   audit "failed method=${method} pid=$$"
   cleanup_failed_enable
@@ -1959,7 +1956,7 @@ case "$1" in
     if surfing_rules_present; then
         destroy_all_rules
     else
-        log Info "未检测到残留规则，跳过清理."
+        log Info "当前无残留规则链，跳过清理."
     fi
 
     if [ "${ipv6}" = "enable" ] ; then
@@ -2154,17 +2151,17 @@ case "$1" in
   check-fast)
     current_phase=$(phase_value)
     if [ "$current_phase" != "ready" ]; then
-      log Error "规则自检失败: phase=${current_phase:-unknown}"
+      log Error "规则链健康检查失败: phase=${current_phase:-unknown}"
       exit 1
     fi
     if gate_lists_ready; then
       expected=$(cat "$iptables_gate_file" 2>/dev/null)
       if [ -z "$expected" ]; then
-        log Error "规则自检失败: gate 状态文件缺失"
+        log Error "规则链健康检查失败: gate 状态文件缺失"
         exit 1
       fi
       if ! gate_check "$expected"; then
-        log Error "规则自检失败: gate 状态异常 (expected=${expected})"
+        log Error "规则链健康检查失败: gate 状态异常 (expected=${expected})"
         exit 1
       fi
     fi

@@ -251,13 +251,13 @@ static int spawn_sync(int stage) {
         char path[PATH_MAX];
         char *argv[4];
         if (stage == 0) {
-            snprintf(path, sizeof(path), "%s/net.inotify", g_scripts_dir);
+            snprintf(path, sizeof(path), "%s/net.event", g_scripts_dir);
             argv[0] = path;
             argv[1] = "w";
             argv[2] = "netlink:addr";
             argv[3] = NULL;
         } else {
-            snprintf(path, sizeof(path), "%s/ctr.inotify", g_scripts_dir);
+            snprintf(path, sizeof(path), "%s/net.control", g_scripts_dir);
             argv[0] = path;
             argv[1] = "w";
             argv[2] = NULL;

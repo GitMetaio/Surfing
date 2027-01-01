@@ -383,7 +383,7 @@ static void init_targets(void) {
     memset(g_targets, 0, sizeof(g_targets));
 
     g_targets[TARGET_MODULE] = (watch_target_t){
-        .script = "box.inotify",
+        .script = "box.event",
         .path = EVENTS_MODULE_DIR,
         .is_dir = 1,
         .mask = dir_mask,
@@ -392,7 +392,7 @@ static void init_targets(void) {
         .child = -1,
     };
     g_targets[TARGET_HOSTS] = (watch_target_t){
-        .script = "box.inotify",
+        .script = "box.event",
         .path = EVENTS_HOSTS_DIR,
         .is_dir = 1,
         .mask = dir_mask,
@@ -401,7 +401,7 @@ static void init_targets(void) {
         .child = -1,
     };
     g_targets[TARGET_NET] = (watch_target_t){
-        .script = "net.inotify",
+        .script = "net.event",
         .path = EVENTS_NET_DIR,
         .is_dir = 1,
         .mask = file_mask,
@@ -410,7 +410,7 @@ static void init_targets(void) {
         .child = -1,
     };
     g_targets[TARGET_RT_TABLES] = (watch_target_t){
-        .script = "ctr.inotify",
+        .script = "net.control",
         .path = EVENTS_RT_TABLES,
         .is_dir = 0,
         .mask = file_mask,
