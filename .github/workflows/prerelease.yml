@@ -88,7 +88,7 @@ jobs:
       - name: Get Short Commit Hash
         run: echo "SHORT_HASH=${GITHUB_SHA::7}" >> $GITHUB_ENV
 
-      - name: Resolve previous release tag
+      - name: Previous release tag
         id: base
         run: |
           base=$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD 2>/dev/null || true)
@@ -112,6 +112,57 @@ jobs:
             --mode alpha \
             --timestamp "$TIMESTAMP" \
             --output alpha_notes.md
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq autoconf automake libtool make pkg-config bzip2 xz-utils
+
+      - name: Android NDK
+        run: |
+          set -eu
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMGR="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMGR" ]; then
+            SDKMGR="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          fi
+
+          find_installed_ndk() {
+            [ -d "$SDK/ndk" ] || return 1
+            for dir in $(find "$SDK/ndk" -mindepth 1 -maxdepth 1 -type d | sort -Vr); do
+              [ -x "$dir/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang" ] || continue
+              printf '%s\n' "$dir"
+              return 0
+            done
+            return 1
+          }
+
+          NDK="$(find_installed_ndk || true)"
+          INSTALLED_VERSION="${NDK##*/}"
+          LATEST_VERSION="$("$SDKMGR" --sdk_root="$SDK" --list 2>/dev/null < /dev/null \
+            | awk '/^[[:space:]]*ndk[;\/]/ {
+                if ($0 ~ /-(rc|beta|alpha)/) next
+                line=$0
+                sub(/^[[:space:]]*ndk[;\/]/, "", line)
+                split(line, part, /[[:space:]|]+/)
+                print part[1]
+              }' | sort -V | tail -n 1 || true)"
+
+          if [ -n "$LATEST_VERSION" ] && [ "$LATEST_VERSION" != "$INSTALLED_VERSION" ]; then
+            if [ -z "$NDK" ] || [ "$(printf '%s\n%s\n' "$INSTALLED_VERSION" "$LATEST_VERSION" | sort -V | tail -n 1)" != "$INSTALLED_VERSION" ]; then
+              echo "Installing Android NDK $LATEST_VERSION..."
+              yes | "$SDKMGR" --sdk_root="$SDK" "ndk;$LATEST_VERSION" >/dev/null
+              NDK="$SDK/ndk/$LATEST_VERSION"
+            fi
+          fi
+
+          if [ -z "$NDK" ]; then
+            echo "Error: Android NDK not found." >&2
+            exit 1
+          fi
+          test -x "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+          echo "Using Android NDK: $NDK"
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
 
       - name: Run build.sh
         run: sh build.sh

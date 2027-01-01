@@ -375,17 +375,23 @@ def main():
     compare = compare_url(args.repo, args.base, head_sha)
 
     if args.mode == "alpha":
-        content = (
+        header = (
             "Synchronize the latest code updates of branches and keep only the latest version\n"
             "\n"
-            f"Release Timestamp: {timestamp}\n"
-            "\n"
-            "## What's Changed\n"
-            "\n"
-            f"{grouped}\n"
-            "\n"
-            f"**Full Changelog**: {compare}"
+            f"Release Timestamp: {timestamp}"
         )
+        if grouped == "_No changes._":
+            content = header
+        else:
+            content = (
+                f"{header}\n"
+                "\n"
+                "## What's Changed\n"
+                "\n"
+                f"{grouped}\n"
+                "\n"
+                f"**Full Changelog**: {compare}"
+            )
         write_output(args.output, content)
     elif args.mode == "release":
         content = (
