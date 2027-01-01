@@ -8,11 +8,11 @@ MONITOR_FILE=$3
 SCRIPTS=$(realpath "$0")
 SCRIPTS_DIR=$(dirname "${SCRIPTS}")
 
-WATCHERS_LIB_ONLY=1
-. "${SCRIPTS_DIR}/watchers"
-unset WATCHERS_LIB_ONLY
-
 . "${SCRIPTS_DIR}/box.config"
+
+WATCHERS_LIB_ONLY=1
+. "${SCRIPTS_DIR}/box.watchers"
+unset WATCHERS_LIB_ONLY
 
 export TZ=Asia/Shanghai
 RUN_LOG="${run_path}/run.log"
@@ -36,7 +36,6 @@ chmod 700 "${state_dir}" 2>/dev/null
 
 SERVICE_PATH="${SCRIPTS_DIR}/box.service"
 TPROXY_PATH="${SCRIPTS_DIR}/box.iptables"
-INOTIFY_SCRIPT="/data/adb/box_bll/scripts/box.inotify"
 MODULE_DIR="/data/adb/modules/Surfing"
 HOSTS_PATH="/data/adb/box_bll/clash/etc"
 HOSTS_FILE="/data/adb/box_bll/clash/etc/hosts"
@@ -86,7 +85,7 @@ service_control() {
         fi
         [ "$rc" -eq 75 ] && log Warn "规则构建中，稍后重试."
         service_unlock
-        "${SCRIPTS_DIR}/ctr.inotify" w force >> "${RUN_LOG}" 2>> "${ERR_LOG}"
+        "${SCRIPTS_DIR}/net.control" w force >> "${RUN_LOG}" 2>> "${ERR_LOG}"
         return 0
     fi
 
@@ -135,7 +134,7 @@ handle_hosts_event() {
 }
 handle_hosts_event
 
-ensure_inotifyd() {
+ensure_watcher() {
     local script="$1" target="$2"
     case "$target" in
         netlink:*|daemon|events|addr) ;;
@@ -150,10 +149,10 @@ ensure_inotifyd() {
     fi
 }
 
-handle_inotify_event() {
+handle_event() {
     [ ! -d "$HOSTS_PATH" ] && /system/bin/mkdir -p "$HOSTS_PATH"
     watcher_list | while IFS='|' read -r script target; do
-        ensure_inotifyd "$script" "$target"
+        ensure_watcher "$script" "$target"
     done
 }
-handle_inotify_event
+handle_event

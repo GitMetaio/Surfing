@@ -2,9 +2,14 @@
 
 export PATH="/data/adb/box_bll/bin:$PATH"
 
-watchers_scripts_dir=$(dirname "$(realpath "$0")")
-watchers_bin_dir=$(cd "${watchers_scripts_dir}/../bin" 2>/dev/null && pwd)
-[ -n "$watchers_bin_dir" ] || watchers_bin_dir="${watchers_scripts_dir}/../bin"
+if [ -n "${box_path:-}" ] && [ -d "${box_path}/bin" ]; then
+    watchers_scripts_dir="${box_path}/scripts"
+    watchers_bin_dir="${box_path}/bin"
+else
+    watchers_scripts_dir=$(dirname "$(realpath "$0")")
+    watchers_bin_dir=$(cd "${watchers_scripts_dir}/../bin" 2>/dev/null && pwd)
+    [ -n "$watchers_bin_dir" ] || watchers_bin_dir="${watchers_scripts_dir}/../bin"
+fi
 
 watcher_list() {
     printf '%s\n' \
@@ -13,22 +18,11 @@ watcher_list() {
 }
 
 watcher_exec_path() {
-    if [ -x "${watchers_bin_dir}/$1" ]; then
-        printf '%s/%s' "${watchers_bin_dir}" "$1"
-    else
-        printf '%s/%s' "${watchers_scripts_dir}" "$1"
-    fi
+    printf '%s/%s' "${watchers_bin_dir}" "$1"
 }
 
 watcher_pattern() {
-    case "$2" in
-        netlink:*|daemon|events|addr)
-            printf '%s %s' "$(watcher_exec_path "$1")" "$2"
-            ;;
-        *)
-            printf 'inotifyd %s/%s %s' "$watchers_scripts_dir" "$1" "$2"
-            ;;
-    esac
+    printf '%s %s' "$(watcher_exec_path "$1")" "$2"
 }
 
 watcher_pids() {
@@ -39,21 +33,36 @@ watcher_running() {
     [ -n "$(watcher_pids "$1" "$2")" ]
 }
 
+watcher_wait_ready() {
+    local target="$1" waited=0
+    case "$target" in
+        addr)
+            while [ ! -f /data/misc/net/rt_tables ]; do
+                sleep 3
+                waited=$((waited + 1))
+                [ "$waited" -ge 100 ] && return 1
+            done
+            ;;
+    esac
+    return 0
+}
+
 watcher_start() {
     local script="$1" target="$2" exec_path
+    exec_path=$(watcher_exec_path "$script")
+    [ -x "$exec_path" ] || return 1
+    watcher_running "$script" "$target" && return 0
+    "${watchers_bin_dir}/setsid" "$exec_path" "$target" >/dev/null 2>&1 &
+}
+
+watcher_start_later() {
+    local script="$1" target="$2"
     case "$target" in
-        netlink:*|daemon|events|addr)
-            exec_path=$(watcher_exec_path "$script")
-            [ -x "$exec_path" ] || return 1
-            watcher_running "$script" "$target" && return 0
-            "${watchers_bin_dir}/setsid" "$exec_path" \
-                "$target" >/dev/null 2>&1 &
+        addr)
+            ( watcher_wait_ready "$target" && watcher_start "$script" "$target" ) &
             ;;
         *)
-            [ -e "$target" ] || return 1
-            watcher_running "$script" "$target" && return 0
-            "${watchers_bin_dir}/setsid" "${watchers_bin_dir}/inotifyd" \
-                "${watchers_scripts_dir}/${script}" "$target" >/dev/null 2>&1 &
+            watcher_start "$script" "$target"
             ;;
     esac
 }
@@ -77,7 +86,7 @@ watcher_stop() {
 watcher_start_all() {
     local script target
     watcher_list | while IFS='|' read -r script target; do
-        watcher_start "$script" "$target"
+        watcher_start_later "$script" "$target"
     done
 }
 
@@ -86,6 +95,18 @@ watcher_stop_all() {
     watcher_list | while IFS='|' read -r script target; do
         watcher_stop "$script" "$target"
     done
+}
+
+watcher_restart() {
+    local script="$1" target="$2"
+    watcher_stop "$script" "$target"
+    watcher_start "$script" "$target"
+}
+
+watcher_restart_all() {
+    watcher_stop_all
+    sleep 0.3
+    watcher_start_all
 }
 
 watcher_status() {
@@ -112,9 +133,7 @@ if [ "${WATCHERS_LIB_ONLY:-0}" != "1" ]; then
             watcher_status
             ;;
         restart)
-            watcher_stop_all
-            sleep 0.3
-            watcher_start_all
+            watcher_restart_all
             watcher_status
             ;;
         status)

@@ -352,7 +352,7 @@ bypass_stop_service() {
 
 schedule_wifi_recheck() {
     [ "$enable_network_service_control" = "true" ] || return 0
-    setsid /system/bin/sh -c 'sleep 3; BOX_IPTABLES_ACTIVE=0 /system/bin/sh "$0" w force' "${scripts_dir}/ctr.inotify" >/dev/null 2>&1 &
+    setsid /system/bin/sh -c 'sleep 3; BOX_IPTABLES_ACTIVE=0 /system/bin/sh "$0" w force' "${scripts_dir}/net.control" >/dev/null 2>&1 &
 }
 
 bypass_resume_service() {

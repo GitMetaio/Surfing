@@ -38,7 +38,7 @@ su -c 'touch /data/adb/modules/Surfing/disable'
 执行链路：
 
 ```text
-box.inotify 收到 n（创建）事件
+box.event 收到 n（创建）事件
   -> box.service stop
   -> box.iptables disable
 ```
@@ -60,7 +60,7 @@ su -c 'rm -f /data/adb/modules/Surfing/disable'
 执行链路：
 
 ```text
-box.inotify 收到 d（删除）事件
+box.event 收到 d（删除）事件
   -> box.service start
   -> box.iptables enable
 ```
@@ -208,11 +208,11 @@ ipv6_disable_exclude 可额外排除接口，支持通配符，多个接口用�
 
 ## 4. 网络事件控制
 
-### 4.1 `ctr.inotify`
+### 4.1 `net.control`
 
 ```sh
-su -c '/data/adb/box_bll/scripts/ctr.inotify w'
-su -c '/data/adb/box_bll/scripts/ctr.inotify w force'
+su -c '/data/adb/box_bll/scripts/net.control w'
+su -c '/data/adb/box_bll/scripts/net.control w force'
 ```
 
 | 参数 | 语义 |
@@ -220,7 +220,7 @@ su -c '/data/adb/box_bll/scripts/ctr.inotify w force'
 | `w` | 普通网络/控制事件，2 秒防抖 |
 | `w force` | 显式触发，跳过防抖 |
 
-APP 保存网络过滤配置时使用 `ctr.inotify w force`
+APP 保存网络过滤配置时使用 `net.control w force`
 
 `enable_network_service_control` 控制 SSID/MAC 自动控制：
 
@@ -229,23 +229,23 @@ true  -> 启用
 false -> 不执行自动网络控制，恢复状态后退出
 ```
 
-### 4.2 `net.inotify`
+### 4.2 `net.event`
 
 ```sh
-su -c '/data/adb/box_bll/scripts/net.inotify w'
+su -c '/data/adb/box_bll/scripts/net.event w'
 ```
 
 职责：
 
-- 监听 `/data/misc/net`
+- 处理 `/data/misc/net` 和地址变化事件
 - 计算地址指纹
 - 地址未变化时跳过 `sync-local-ips`
 - 地址变化时批量同步防回环地址
 - 执行 `check-fast`，必要时 `repair`
 
-### 4.3 `box.inotify`
+### 4.3 `box.event`
 
-监听：
+处理来源：
 
 ```text
 /data/adb/modules/Surfing
@@ -358,7 +358,7 @@ su -c '/data/adb/box_bll/scripts/box.iptables check-clean'
 ### APP 保存网络过滤
 
 ```sh
-su -c '/data/adb/box_bll/scripts/ctr.inotify w force'
+su -c '/data/adb/box_bll/scripts/net.control w force'
 ```
 
 ---
