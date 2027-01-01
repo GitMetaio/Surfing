@@ -9,6 +9,7 @@ SCRIPTS=$(realpath "$0")
 SCRIPTS_DIR=$(dirname "${SCRIPTS}")
 
 . "${SCRIPTS_DIR}/box.config"
+BUSYBOX="${box_path}/bin/busybox"
 
 WATCHERS_LIB_ONLY=1
 . "${SCRIPTS_DIR}/box.watchers"
@@ -103,6 +104,16 @@ service_control() {
 }
 service_control
 
+unmount_system_hosts() {
+    local unmount_try=0
+    while grep -q " /system/etc/hosts " /proc/self/mountinfo 2>/dev/null; do
+        [ "$unmount_try" -ge 5 ] && return 1
+        "${BUSYBOX}" umount -l "$SYSTEM_HOSTS" >/dev/null 2>&1 || return 1
+        unmount_try=$((unmount_try + 1))
+    done
+    return 0
+}
+
 handle_hosts_event() {
     if [ "$MONITOR_FILE" = "hosts" ]; then
         case "$EVENT" in
@@ -116,18 +127,21 @@ handle_hosts_event() {
                 echo "$current_time" > "$lock_file"
                 
                 log Info "Hosts 已变动，正在执行重新映射."
-                umount -l "$SYSTEM_HOSTS" >/dev/null 2>&1
-                if [ -f "$HOSTS_FILE" ]; then
-                    if mount -o bind "$HOSTS_FILE" "$SYSTEM_HOSTS" >/dev/null 2>&1; then
-                        log Info "Hosts 动态挂载成功."
-                    else
-                        log Error "Hosts 挂载失败."
+                if unmount_system_hosts; then
+                    if [ -f "$HOSTS_FILE" ]; then
+                        if "${BUSYBOX}" mount -o bind "$HOSTS_FILE" "$SYSTEM_HOSTS" >/dev/null 2>&1; then
+                            log Info "Hosts 动态挂载成功."
+                        else
+                            log Error "Hosts 挂载失败."
+                        fi
                     fi
+                else
+                    log Error "Hosts 挂载失败."
                 fi
                 ;;
             d)
                 log Warn "Hosts 文件已删除，正在还原系统原生状态."
-                umount -l "$SYSTEM_HOSTS" >/dev/null 2>&1
+                unmount_system_hosts
                 ;;
         esac
     fi

@@ -5,6 +5,7 @@ ASH_STANDALONE=1
 MIN_KSU_VER=10670; KSU_DIR_VER=10683
 LANG_EN=false
 TEMP_ROOT_MODE=false
+UPDATE_MODE=false
 
 CURRENT_MODULES_DIR="/data/adb/modules"
 magisk -v | grep -q lite && abort "Error: Magisk Lite is no longer supported. Please use standard Magisk / KernelSU / APatch"
@@ -22,6 +23,7 @@ INSTALL_DIR="/data/app"
 HOSTS_FILE="$BOX_BLL_PATH/clash/etc/hosts"
 HOSTS_PATH="$BOX_BLL_PATH/clash/etc"
 HOSTS_BACKUP="$BOX_BLL_PATH/clash/etc/hosts.bak"
+SYSTEM_HOSTS="/system/etc/hosts"
 SURFING_TILE_ZIP="$MODPATH/SurfingTile.zip"
 
 [ "$BOOTMODE" != true ] && abort "Error: Please install via Magisk Manager / KernelSU Manager / APatch"; [ "$KSU" = true ] && [ "$KSU_VER_CODE" -lt "$MIN_KSU_VER" ] && abort "Error: Please update your KernelSU Manager version"; [ "$KSU" = true ] && [ "$KSU_VER_CODE" -lt "$KSU_DIR_VER" ] && service_dir="/data/adb/ksu/service.d" || service_dir="/data/adb/service.d"
@@ -187,6 +189,51 @@ choose_to_umount_hosts_file() {
   fi
 }
 
+choose_hosts_mount_choice() {
+  print_lang "是否挂载 hosts 文件到系统？" "Mount the hosts file to the system?"
+  print_lang "音量上键: 挂载" "Volume Up: Mount"
+  print_lang "音量下键: 卸载 (恢复默认)" "Volume Down: Uninstall default"
+  print_lang "请等待输入 (10s)..." "Waiting for input (10s)..."
+  if choose_volume_key; then
+    return 0
+  fi
+  return 1
+}
+
+run_in_global_ns() {
+  "${BIN_PATH}/busybox" nsenter -t 1 -m "$@"
+}
+
+unmount_system_hosts() {
+  unmount_try=0
+  while grep -q " /system/etc/hosts " /proc/1/mountinfo 2>/dev/null; do
+    [ "$unmount_try" -ge 5 ] && return 1
+    run_in_global_ns "${BIN_PATH}/busybox" umount -l "$SYSTEM_HOSTS" >/dev/null 2>&1 || return 1
+    unmount_try=$((unmount_try + 1))
+  done
+  return 0
+}
+
+apply_update_hosts() {
+  if [ -f "$HOSTS_FILE" ]; then
+    cp -f "$HOSTS_FILE" "$HOSTS_BACKUP"
+  fi
+
+  if [ "$1" = "mount" ]; then
+    mkdir -p "$HOSTS_PATH"
+    cp -f "$MODPATH/box_bll/clash/etc/hosts" "$HOSTS_FILE"
+    if unmount_system_hosts; then
+      run_in_global_ns "${BIN_PATH}/busybox" mount -o bind "$HOSTS_FILE" "$SYSTEM_HOSTS" >/dev/null 2>&1
+    fi
+    print_lang "Hosts 文件已挂载." "Hosts file mounted."
+  else
+    if unmount_system_hosts; then
+      rm -f "$HOSTS_FILE"
+    fi
+    print_lang "Hosts 文件卸载完成." "Uninstalling hosts file is complete."
+  fi
+}
+
 choose_to_restore_config() {
   if [ -f "$BOX_BLL_PATH/clash/config.yaml.bak" ]; then
     ui_print " "
@@ -216,8 +263,24 @@ if [ ! -d "$BOX_BLL_PATH" ]; then
   choose_temp_root_mode
 fi
 
+if [ -d "$BOX_BLL_PATH" ]; then
+  for pid in $(pidof inotifyd); do grep -qE "box.inotify|net.inotify|ctr.inotify|box.event|net.event|net.control" "/proc/$pid/cmdline" 2>/dev/null && kill "$pid"; done
+  pkill -f "events.monitor daemon" 2>/dev/null
+  pkill -f "addr.monitor netlink:addr" 2>/dev/null
+  pkill -f "events_monitor daemon" 2>/dev/null
+  pkill -f "addr_monitor netlink:addr" 2>/dev/null
+  pkill -f "wake.monitor daemon:coloros" 2>/dev/null
+  pkill -f "wake_monitor daemon:coloros" 2>/dev/null
+  pkill -f "box_monitor events" 2>/dev/null
+  pkill -f "box_monitor addr" 2>/dev/null
+  pkill -f "box_monitor wake" 2>/dev/null
+  pkill -f "box_monitor thaw" 2>/dev/null
+  sleep 1
+fi
+
 sync_version_from_module_prop
     if [ -d "$BOX_BLL_PATH" ]; then
+      UPDATE_MODE=true
       print_lang "正在更新模块..." "Updating module..."
       ui_print "↴"
 
@@ -243,9 +306,6 @@ sync_version_from_module_prop
           esac
         }
       fi
-
-      [ -f "$HOSTS_FILE" ] && cp -f "$HOSTS_FILE" "$HOSTS_BACKUP"
-      mkdir -p "$HOSTS_PATH" && touch "$HOSTS_FILE"
 
       cp "$BOX_BLL_PATH/clash/config.yaml" "$BOX_BLL_PATH/clash/config.yaml.bak"
       cp -f "$MODPATH/box_bll/clash/config.yaml" "$BOX_BLL_PATH/clash/"
@@ -274,26 +334,14 @@ sync_version_from_module_prop
 
       restore_subscribe_urls
 
-      for pid in $(pidof inotifyd); do grep -qE "box.inotify|net.inotify|ctr.inotify|box.event|net.event|net.control" "/proc/$pid/cmdline" 2>/dev/null && kill "$pid"; done
-      pkill -f "events.monitor daemon" 2>/dev/null
-      pkill -f "addr.monitor netlink:addr" 2>/dev/null
-      pkill -f "events_monitor daemon" 2>/dev/null
-      pkill -f "addr_monitor netlink:addr" 2>/dev/null
-      pkill -f "wake.monitor daemon:coloros" 2>/dev/null
-      pkill -f "wake_monitor daemon:coloros" 2>/dev/null
-      pkill -f "box_monitor events" 2>/dev/null
-      pkill -f "box_monitor addr" 2>/dev/null
-      pkill -f "box_monitor wake" 2>/dev/null
-      pkill -f "box_monitor thaw" 2>/dev/null
-
-      chmod 755 "${BIN_PATH}/box_monitor" && "$BIN_PATH/setsid" "${BIN_PATH}/box_monitor" "events" >/dev/null 2>&1 &
-      chmod 755 "${BIN_PATH}/box_monitor" && "$BIN_PATH/setsid" "${BIN_PATH}/box_monitor" "addr" >/dev/null 2>&1 &
-
-      sleep 1
-      cp -f "$MODPATH/box_bll/clash/etc/hosts" "$BOX_BLL_PATH/clash/etc/"
+      if choose_hosts_mount_choice; then
+        update_hosts_action="mount"
+      else
+        update_hosts_action="unmount"
+      fi
+      apply_update_hosts "$update_hosts_action"
       rm -rf "$MODPATH/box_bll"
 
-      choose_to_umount_hosts_file
       choose_to_restore_config
       
       print_lang "更新已完成." "Update completed."
@@ -321,6 +369,18 @@ set_perm "$service_dir/Surfing_service.sh" 0 0 0700
 rm -f "$BOX_BLL_PATH/scripts/start" "$BOX_BLL_PATH/scripts/start.sh"
 chmod ugo+x "$BOX_BLL_PATH/scripts/"*
 
+if [ "$UPDATE_MODE" = "true" ]; then
+  chmod 755 "${BIN_PATH}/box_monitor"
+  if [ -x "${BIN_PATH}/busybox" ] && run_in_global_ns "${BIN_PATH}/busybox" true >/dev/null 2>&1; then
+    "${BIN_PATH}/busybox" nsenter -t 1 -m "${BIN_PATH}/busybox" setsid "${BIN_PATH}/box_monitor" "events" >/dev/null 2>&1 &
+    "${BIN_PATH}/busybox" nsenter -t 1 -m "${BIN_PATH}/busybox" setsid "${BIN_PATH}/box_monitor" "addr" >/dev/null 2>&1 &
+  else
+    "${BIN_PATH}/busybox" setsid "${BIN_PATH}/box_monitor" "events" >/dev/null 2>&1 &
+    "${BIN_PATH}/busybox" setsid "${BIN_PATH}/box_monitor" "addr" >/dev/null 2>&1 &
+  fi
+  sleep 1
+fi
+
 if [ "$TEMP_ROOT_MODE" = "true" ]; then
   case "$MODPATH" in
     "$SURFING_PATH"|"$SURFING_PATH"/*) ;;
@@ -333,7 +393,11 @@ if [ "$TEMP_ROOT_MODE" = "true" ]; then
   esac
   set_perm_recursive "$SURFING_PATH" 0 0 0755 0644
   print_lang "临时 Root 模式: 正在当前会话启动服务..." "Temporary Root mode: starting service in current session..."
-  "$BIN_PATH/setsid" /system/bin/sh "$service_dir/Surfing_service.sh" --now >/dev/null 2>&1 &
+  if [ -x "${BIN_PATH}/busybox" ] && run_in_global_ns "${BIN_PATH}/busybox" true >/dev/null 2>&1; then
+    "${BIN_PATH}/busybox" nsenter -t 1 -m "${BIN_PATH}/busybox" setsid /system/bin/sh "$service_dir/Surfing_service.sh" --now >/dev/null 2>&1 &
+  else
+    "${BIN_PATH}/busybox" setsid /system/bin/sh "$service_dir/Surfing_service.sh" --now >/dev/null 2>&1 &
+  fi
   sleep 1
 fi
 
