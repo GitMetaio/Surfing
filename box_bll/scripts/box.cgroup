@@ -1,0 +1,21 @@
+#!/system/bin/sh
+
+escape_app_cgroup() {
+    local pid="${1:-$$}" cgroup target current
+    [ -r "/proc/${pid}/cgroup" ] || return 0
+    cgroup=$(cat "/proc/${pid}/cgroup" 2>/dev/null) || return 0
+    case "${cgroup}" in
+        *"/apps"*|*"/uid_"*) ;;
+        *) return 0 ;;
+    esac
+    for target in /sys/fs/cgroup/cgroup.procs /dev/memcg/cgroup.procs; do
+        [ -w "${target}" ] || continue
+        printf '%s\n' "${pid}" > "${target}" 2>/dev/null || continue
+        current=$(cat "/proc/${pid}/cgroup" 2>/dev/null)
+        case "${current}" in
+            *"/apps"*|*"/uid_"*) ;;
+            *) return 0 ;;
+        esac
+    done
+    return 0
+}

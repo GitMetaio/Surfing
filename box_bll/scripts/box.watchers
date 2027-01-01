@@ -11,10 +11,13 @@ else
     [ -n "$watchers_bin_dir" ] || watchers_bin_dir="${watchers_scripts_dir}/../bin"
 fi
 
+. "${watchers_scripts_dir}/box.cgroup"
+
 watcher_list() {
     printf '%s\n' \
         'box_monitor|events' \
-        'box_monitor|addr'
+        'box_monitor|addr' \
+        'box_guard|guard'
 }
 
 watcher_exec_path() {
@@ -49,6 +52,9 @@ watcher_wait_ready() {
 
 watcher_start() {
     local script="$1" target="$2" exec_path
+    if [ "$script" = "box_guard" ] && [ ! -x "${watchers_bin_dir}/box_guard" ]; then
+        ln -sf box_monitor "${watchers_bin_dir}/box_guard" 2>/dev/null
+    fi
     exec_path=$(watcher_exec_path "$script")
     [ -x "$exec_path" ] || return 1
     watcher_running "$script" "$target" && return 0
@@ -123,6 +129,7 @@ watcher_status() {
 }
 
 if [ "${WATCHERS_LIB_ONLY:-0}" != "1" ]; then
+    escape_app_cgroup
     case "$1" in
         start)
             watcher_start_all

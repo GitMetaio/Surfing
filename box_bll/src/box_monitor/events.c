@@ -6,6 +6,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -65,7 +66,10 @@ static volatile sig_atomic_t g_stop = 0;
 
 static char g_scripts_dir[PATH_MAX] = "/data/adb/box_bll/scripts";
 static char g_box_path[PATH_MAX] = "/data/adb/box_bll";
+static char g_run_path[PATH_MAX] = "/data/adb/box_bll/run";
 static char g_state_dir[PATH_MAX] = "/dev/.surfing";
+static char g_bin_name[64] = "clash";
+static int g_disable_present = -1;
 
 static watch_target_t g_targets[TARGET_COUNT];
 
@@ -173,6 +177,8 @@ static void load_config(void) {
     size_t len = 0;
     while (getline(&line, &len, f) > 0) {
         parse_config_line(line, "box_path", g_box_path, sizeof(g_box_path));
+        parse_config_line(line, "run_path", g_run_path, sizeof(g_run_path));
+        parse_config_line(line, "bin_name", g_bin_name, sizeof(g_bin_name));
     }
     rewind(f);
     while (getline(&line, &len, f) > 0) {
@@ -185,7 +191,7 @@ static void load_config(void) {
 static int acquire_lock(void) {
     char lock_path[PATH_MAX];
     snprintf(lock_path, sizeof(lock_path), "%s/events_monitor.flock", g_state_dir);
-    int fd = open(lock_path, O_CREAT | O_RDWR, 0600);
+    int fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (fd < 0) return -1;
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
         close(fd);
@@ -215,6 +221,29 @@ static void schedule_event(watch_target_t *target, char event, int priority, con
     }
     target->pending = 1;
     target->deadline_ms = now_ms() + target->debounce_ms;
+}
+
+static int module_disable_exists(void) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/disable", EVENTS_MODULE_DIR);
+    return access(path, F_OK) == 0;
+}
+
+static void sync_disable_state(watch_target_t *target, int force_emit) {
+    int present = module_disable_exists();
+    if (g_disable_present < 0) {
+        g_disable_present = present;
+        if (present) schedule_event(target, 'n', 10, "disable");
+        return;
+    }
+    if (present != g_disable_present) {
+        g_disable_present = present;
+        schedule_event(target, present ? 'n' : 'd', 10, "disable");
+        return;
+    }
+    if (present && force_emit) {
+        schedule_event(target, 'n', 10, "disable");
+    }
 }
 
 static int spawn_handler(watch_target_t *target) {
@@ -297,11 +326,15 @@ static void ensure_watches(int inotify_fd, int *missing) {
         if (target->watched_once) {
             if (i == TARGET_RT_TABLES) {
                 schedule_event(target, 'w', 10, "");
-            } else if (i == TARGET_MODULE || i == TARGET_HOSTS) {
+            } else if (i == TARGET_MODULE) {
+                sync_disable_state(target, 1);
+            } else if (i == TARGET_HOSTS) {
                 schedule_event(target, 'e', 1, "");
             } else {
                 schedule_event(target, 'w', 10, "");
             }
+        } else if (i == TARGET_MODULE) {
+            sync_disable_state(target, 0);
         }
         target->watched_once = 1;
     }
@@ -326,9 +359,13 @@ static void handle_target_event(int idx, watch_target_t *target, uint32_t mask, 
     if (idx == TARGET_MODULE) {
         if (strcmp(name, "disable") == 0) {
             if (mask & (IN_CREATE | IN_MOVED_TO)) {
+                g_disable_present = 1;
                 schedule_event(target, 'n', 10, "disable");
             } else if (mask & (IN_DELETE | IN_MOVED_FROM)) {
+                g_disable_present = 0;
                 schedule_event(target, 'd', 10, "disable");
+            } else if (mask & (IN_MODIFY | IN_CLOSE_WRITE | IN_ATTRIB)) {
+                sync_disable_state(target, 0);
             }
             return;
         }
@@ -383,7 +420,7 @@ static int handle_inotify(int inotify_fd) {
             ptr += sizeof(*ev) + ev->len;
 
             if (ev->mask & IN_Q_OVERFLOW) {
-                schedule_event(&g_targets[TARGET_MODULE], 'e', 1, "");
+                sync_disable_state(&g_targets[TARGET_MODULE], 1);
                 schedule_event(&g_targets[TARGET_HOSTS], 'e', 1, "");
                 schedule_event(&g_targets[TARGET_NET], 'w', 10, "");
                 schedule_event(&g_targets[TARGET_RT_TABLES], 'w', 10, "");
@@ -492,6 +529,7 @@ static int read_proc_start_time(pid_t pid, unsigned long long *out) {
     for (int idx = 0; idx <= 19; idx++) {
         token = strtok_r(idx == 0 ? rparen + 1 : NULL, " ", &saveptr);
         if (!token) return -1;
+        if (idx == 0 && (token[0] == 'Z' || token[0] == 'X')) return -1;
     }
     char *end = NULL;
     unsigned long long value = strtoull(token, &end, 10);
@@ -641,7 +679,42 @@ static void reap_recovery_child(void) {
     }
 }
 
+static int self_in_app_cgroup(void) {
+    FILE *f = fopen("/proc/self/cgroup", "r");
+    if (!f) return 0;
+    char line[512];
+    int in_apps = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strstr(line, "/apps") || strstr(line, "/uid_")) {
+            in_apps = 1;
+            break;
+        }
+    }
+    fclose(f);
+    return in_apps;
+}
+
+void box_escape_app_cgroup(void) {
+    if (!self_in_app_cgroup()) return;
+    char pidbuf[32];
+    int len = snprintf(pidbuf, sizeof(pidbuf), "%d\n", (int)getpid());
+    if (len <= 0) return;
+    const char *targets[] = {
+        "/sys/fs/cgroup/cgroup.procs",
+        "/dev/memcg/cgroup.procs",
+    };
+    for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
+        int fd = open(targets[i], O_WRONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        ssize_t ignored = write(fd, pidbuf, (size_t)len);
+        (void)ignored;
+        close(fd);
+        if (!self_in_app_cgroup()) return;
+    }
+}
+
 int box_events_main(void) {
+    box_escape_app_cgroup();
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_signal;
@@ -844,6 +917,375 @@ int box_events_main(void) {
         }
     }
     close(inotify_fd);
+    close(lock_fd);
+    return 0;
+}
+
+#define GUARD_IDLE_MS 500
+#define GUARD_FALLBACK_POLL_MS 1000
+
+static int guard_acquire_lock(void) {
+    char lock_path[PATH_MAX];
+    snprintf(lock_path, sizeof(lock_path), "%s/guard_monitor.flock", g_state_dir);
+    int fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int guard_core_alive(pid_t pid, unsigned long long start_time) {
+    unsigned long long start = 0;
+    if (read_proc_start_time(pid, &start) != 0) return 0;
+    return start == start_time;
+}
+
+#define GUARD_STARTUP_GRACE_MS 2000
+
+static int guard_phase_active(void) {
+    char path[PATH_MAX], value[32];
+    snprintf(path, sizeof(path), "%s/iptables.phase", g_state_dir);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char *line = fgets(value, sizeof(value), f);
+    fclose(f);
+    if (!line) return 0;
+    size_t len = strlen(value);
+    while (len > 0 && (value[len - 1] == '\n' || value[len - 1] == '\r')) value[--len] = '\0';
+    return strcmp(value, "stopped") != 0;
+}
+
+static int guard_phase_stopped(void) {
+    char path[PATH_MAX], value[32];
+    snprintf(path, sizeof(path), "%s/iptables.phase", g_state_dir);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char *line = fgets(value, sizeof(value), f);
+    fclose(f);
+    if (!line) return 0;
+    size_t len = strlen(value);
+    while (len > 0 && (value[len - 1] == '\n' || value[len - 1] == '\r')) value[--len] = '\0';
+    return strcmp(value, "stopped") == 0;
+}
+
+static int guard_consume_expected_stop(pid_t exited_pid) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/core.expected_stop", g_state_dir);
+    if (access(path, F_OK) != 0) return 0;
+
+    int marker_pid = 0;
+    FILE *f = fopen(path, "r");
+    if (f) {
+        if (fscanf(f, "%d", &marker_pid) != 1) marker_pid = 0;
+        fclose(f);
+    }
+    unlink(path);
+    return marker_pid > 0 && marker_pid == (int)exited_pid;
+}
+
+static void guard_log(const char *level, const char *fmt, ...) {
+    char log_path[PATH_MAX];
+    snprintf(log_path, sizeof(log_path), "%s/run.log", g_run_path);
+    int fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+
+    time_t now = time(NULL);
+    struct tm tm;
+    localtime_r(&now, &tm);
+    char ts[64];
+    strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S %Z", &tm);
+
+    char msg[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+
+    char line[768];
+    int n = snprintf(line, sizeof(line), "[%s] [%s]: %s\n", ts, level, msg);
+    if (n > 0) {
+        size_t len = (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1;
+        ssize_t ignored = write(fd, line, len);
+        (void)ignored;
+    }
+    close(fd);
+}
+
+static int guard_run_script(const char *script_name, const char *arg) {
+    char script[PATH_MAX];
+    snprintf(script, sizeof(script), "%s/%s", g_scripts_dir, script_name);
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGHUP, SIG_DFL);
+
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+
+        char log_path[PATH_MAX];
+        snprintf(log_path, sizeof(log_path), "%s/run.log", g_run_path);
+        int out_fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (out_fd >= 0) {
+            dup2(out_fd, STDOUT_FILENO);
+            if (out_fd > STDERR_FILENO) close(out_fd);
+        }
+        snprintf(log_path, sizeof(log_path), "%s/run_error.log", g_run_path);
+        int err_fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (err_fd >= 0) {
+            dup2(err_fd, STDERR_FILENO);
+            if (err_fd > STDERR_FILENO) close(err_fd);
+        }
+
+        execl(script, script, arg, (char *)NULL);
+        _exit(127);
+    }
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return -1;
+}
+
+static int guard_cleanup_rules(void) {
+    return guard_run_script("box.iptables", "disable");
+}
+
+static int guard_enable_rules(void) {
+    return guard_run_script("box.iptables", "enable");
+}
+
+static int guard_start_core(void) {
+    return guard_run_script("box.service", "start");
+}
+
+static int guard_module_disabled(void) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/disable", EVENTS_MODULE_DIR);
+    return access(path, F_OK) == 0;
+}
+
+#define GUARD_RESTART_WINDOW_MS 60000
+#define GUARD_MAX_RESTARTS 3
+
+static void guard_sync_app_state(void) {
+    pid_t pid = fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+        setsid();
+        pid_t grandchild = fork();
+        if (grandchild != 0) _exit(0);
+
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGHUP, SIG_DFL);
+
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+
+        char script[PATH_MAX];
+        snprintf(script, sizeof(script), "%s/box.appstate", g_scripts_dir);
+        execl(script, script, "update", (char *)NULL);
+        _exit(127);
+    }
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return;
+    }
+}
+
+static int guard_restart_core(int restore_rules, long long *restart_times, int *restart_next) {
+    long long now = now_ms();
+    int recent = 0;
+    for (int i = 0; i < GUARD_MAX_RESTARTS; i++) {
+        if (restart_times[i] > 0 && now - restart_times[i] < GUARD_RESTART_WINDOW_MS) {
+            recent++;
+        }
+    }
+    if (recent >= GUARD_MAX_RESTARTS) {
+        guard_log("Warn", "%s core exited repeatedly, automatic restart paused.", g_bin_name);
+        return -1;
+    }
+    restart_times[*restart_next] = now;
+    *restart_next = (*restart_next + 1) % GUARD_MAX_RESTARTS;
+
+    guard_log("Info", "Starting %s core automatically.", g_bin_name);
+    int rc = guard_start_core();
+    if (rc != 0) {
+        guard_log("Error", "%s core automatic restart failed, exit code %d.", g_bin_name, rc);
+        return -1;
+    }
+
+    unsigned long long start = 0;
+    pid_t new_pid = find_proc_pid_by_comm(g_bin_name, &start);
+    if (new_pid <= 0) {
+        guard_log("Error", "%s core did not stay running after restart.", g_bin_name);
+        return -1;
+    }
+    guard_log("Info", "%s core running again, PID %d.", g_bin_name, (int)new_pid);
+
+    if (restore_rules) {
+        int erc = guard_enable_rules();
+        if (erc != 0) {
+            guard_log("Error", "%s core running again, but firewall rule rebuild failed, exit code %d.", g_bin_name, erc);
+            return -1;
+        }
+        pid_t active_pid = find_proc_pid_by_comm(g_bin_name, &start);
+        if (active_pid <= 0) {
+            guard_log("Warn", "%s core exited during firewall rule rebuild, cleaning up rules.", g_bin_name);
+            int drc = guard_cleanup_rules();
+            if (drc == 0) {
+                guard_log("Info", "Network restored to default routing.");
+            } else {
+                guard_log("Error", "Failed to clear residual firewall rules, exit code %d.", drc);
+            }
+            return -1;
+        }
+        guard_log("Info", "Service auto recovery complete, %s core PID %d.", g_bin_name, (int)active_pid);
+    }
+    guard_sync_app_state();
+    return 0;
+}
+
+int box_guard_main(void) {
+    box_escape_app_cgroup();
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_signal;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+
+    resolve_scripts_dir();
+    load_config();
+    setenv("TZ", "Asia/Shanghai", 1);
+    tzset();
+
+    mkdir(g_state_dir, 0700);
+    chmod(g_state_dir, 0700);
+    mkdir(g_run_path, 0755);
+
+    int lock_fd = guard_acquire_lock();
+    if (lock_fd < 0) return 0;
+
+    pid_t core_pid = 0;
+    unsigned long long core_start = 0;
+    int core_pidfd = -1;
+    long long startup_check_at = now_ms() + GUARD_STARTUP_GRACE_MS;
+    int startup_checked = 0;
+    long long restart_times[GUARD_MAX_RESTARTS] = {0};
+    int restart_next = 0;
+
+    while (!g_stop) {
+        if (core_pid <= 0) {
+            unsigned long long start = 0;
+            pid_t pid = find_proc_pid_by_comm(g_bin_name, &start);
+            if (pid > 0) {
+                startup_checked = 1;
+                core_pid = pid;
+                core_start = start;
+                core_pidfd = open_pidfd(pid);
+                continue;
+            }
+            if (!startup_checked && now_ms() >= startup_check_at) {
+                startup_checked = 1;
+                char manual_path[PATH_MAX], marker_path[PATH_MAX];
+                snprintf(manual_path, sizeof(manual_path), "%s/manual", g_box_path);
+                snprintf(marker_path, sizeof(marker_path), "%s/core.expected_stop", g_state_dir);
+                if (access(marker_path, F_OK) == 0) {
+                    unlink(marker_path);
+                } else if (access(manual_path, F_OK) != 0 && guard_phase_active()) {
+                    guard_log("Warn", "%s core not found with active firewall rules, starting automatic recovery.", g_bin_name);
+                    int rc = guard_cleanup_rules();
+                    if (rc == 0) {
+                        guard_log("Info", "Network restored to default routing.");
+                        if (guard_module_disabled()) {
+                            guard_log("Info", "Module disabled, skipping %s core automatic restart.", g_bin_name);
+                        } else {
+                            guard_restart_core(1, restart_times, &restart_next);
+                        }
+                    } else {
+                        guard_log("Error", "Failed to clear residual firewall rules, exit code %d.", rc);
+                    }
+                }
+            }
+            poll(NULL, 0, GUARD_IDLE_MS);
+            continue;
+        }
+
+        int exited = 0;
+        if (core_pidfd >= 0) {
+            struct pollfd pfd = {
+                .fd = core_pidfd,
+                .events = POLLIN,
+                .revents = 0,
+            };
+            int rc = poll(&pfd, 1, -1);
+            if (rc < 0) {
+                if (errno == EINTR) continue;
+                exited = 1;
+            } else if (rc > 0) {
+                exited = 1;
+            }
+        } else {
+            poll(NULL, 0, GUARD_FALLBACK_POLL_MS);
+            if (!guard_core_alive(core_pid, core_start)) exited = 1;
+        }
+
+        if (g_stop) break;
+        if (!exited) continue;
+
+        pid_t exited_pid = core_pid;
+        if (core_pidfd >= 0) close(core_pidfd);
+        core_pid = 0;
+        core_start = 0;
+        core_pidfd = -1;
+
+        if (guard_consume_expected_stop(exited_pid)) continue;
+
+        unsigned long long new_start = 0;
+        if (find_proc_pid_by_comm(g_bin_name, &new_start) > 0) continue;
+
+        char manual_path[PATH_MAX];
+        snprintf(manual_path, sizeof(manual_path), "%s/manual", g_box_path);
+        if (access(manual_path, F_OK) == 0) continue;
+
+        int rules_stopped = guard_phase_stopped();
+        guard_log("Warn", "%s core exited, PID %d, starting automatic recovery.", g_bin_name, (int)exited_pid);
+        int cleanup_ok = 1;
+        if (!rules_stopped) {
+            int rc = guard_cleanup_rules();
+            if (rc == 0) {
+                guard_log("Info", "Network restored to default routing.");
+            } else {
+                guard_log("Error", "Failed to clear firewall rules after %s core exit, exit code %d.", g_bin_name, rc);
+                cleanup_ok = 0;
+            }
+        }
+        if (!cleanup_ok) continue;
+
+        if (guard_module_disabled()) {
+            guard_log("Info", "Module disabled, skipping %s core automatic restart.", g_bin_name);
+            continue;
+        }
+        guard_restart_core(rules_stopped ? 0 : 1, restart_times, &restart_next);
+    }
+
+    if (core_pidfd >= 0) close(core_pidfd);
     close(lock_fd);
     return 0;
 }

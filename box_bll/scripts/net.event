@@ -29,7 +29,7 @@ module_dir="/data/adb/modules/Surfing"
 state_dir="${state_dir:-/dev/.surfing}"
 /system/bin/mkdir -p "${state_dir}" 2>/dev/null
 chmod 700 "${state_dir}" 2>/dev/null
-[ -w "${state_dir}" ] || log Warn "状态目录不可写: ${state_dir}"
+[ -w "${state_dir}" ] || log Warn "State directory not writable: ${state_dir}."
 
 STATE_DIR="${state_dir}"
 LINKCLEAR_LOCK="${STATE_DIR}/linkclear.lock"

@@ -12,6 +12,8 @@ export PATH="/data/adb/box_bll/bin:$PATH"
 scripts=$(realpath "$0")
 scripts_dir=$(dirname "${scripts}")
 [ -f "${scripts_dir}/box.config" ] && . "${scripts_dir}/box.config"
+. "${scripts_dir}/box.cgroup"
+escape_app_cgroup
 
 state_dir="${state_dir:-/dev/.surfing}"
 box_path="${box_path:-/data/adb/box_bll}"
@@ -156,6 +158,8 @@ cleanup_transient_state() {
           "${state_dir}"/boot_stable.flag \
           "${state_dir}"/events_monitor.flock \
           "${state_dir}"/addr_monitor.flock \
+          "${state_dir}"/guard_monitor.flock \
+          "${state_dir}"/core.expected_stop \
           "${state_dir}"/thaw_monitor.flock \
           "${state_dir}"/thaw_monitor.pid \
           "${state_dir}"/wake_monitor.flock \
@@ -174,7 +178,7 @@ restore_hosts_mount() {
 }
 
 run_netd_recovery() {
-    wait_for_netd || { log Warn "netd 恢复等待超时，跳过规则修复."; return 0; }
+    wait_for_netd || { log Warn "netd recovery wait timed out, skipping rule repair."; return 0; }
     sleep 1
     if [ -f "${module_dir}/disable" ] || [ -f "${box_path}/manual" ] || [ -f "${state_dir}/iptables_disabled" ]; then
         return 0
@@ -182,24 +186,24 @@ run_netd_recovery() {
     [ -n "$(pidof "${bin_name}" 2>/dev/null)" ] || return 0
 
     if ! "$iptables_script" check-fast >> "$run_log" 2>> "$err_log"; then
-        log Warn "netd 变化后检测到规则缺失，开始修复."
+        log Warn "Missing rules detected after netd change, starting repair."
         rm -f "${state_dir}/iptables.repair_ts" "${state_dir}/iptables.repair_cnt" 2>/dev/null
         "$iptables_script" repair >> "$run_log" 2>> "$err_log" || true
     fi
 }
 
 run_full_recovery() {
-    wait_for_boot || { log Warn "软重启后等待系统就绪超时，恢复中止."; return 1; }
+    wait_for_boot || { log Warn "System ready wait timed out after soft reboot, recovery aborted."; return 1; }
 
     current_token=$(framework_session_token)
     if [ -f "${state_dir}/recovered.session" ] &&
        [ "$(head -n 1 "${state_dir}/recovered.session" 2>/dev/null)" = "$current_token" ]; then
-        log Info "当前 framework 会话已完成恢复，跳过重复执行."
+        log Info "Framework session already recovered, skipping duplicate run."
         return 0
     fi
 
     if [ -f "${box_path}/manual" ]; then
-        log Info "manual 模式，跳过自动恢复服务和规则."
+        log Info "Manual mode, skipping automatic service and rule recovery."
         start_monitors
         write_session_marker
         current_token=$(framework_session_token)
@@ -207,7 +211,7 @@ run_full_recovery() {
         return 0
     fi
 
-    log Warn "检测到软重启，开始完整恢复模块服务和规则."
+    log Warn "Soft reboot detected, starting full module service and rule recovery."
 
     if [ -x "$service_script" ]; then
         "$service_script" stop >> "$run_log" 2>> "$err_log" || true
@@ -222,17 +226,27 @@ run_full_recovery() {
     stop_by_pattern "${scripts_dir}/[b]ox.service"
     stop_by_pattern "${scripts_dir}/[b]ox.boot"
 
+    if ! "$iptables_script" disable >> "$run_log" 2>> "$err_log"; then
+        log Error "Failed to clean old firewall rules during soft reboot recovery."
+    fi
+
     cleanup_transient_state
     restore_hosts_mount
 
     start_monitors
 
+    core_start_failed=0
     if [ ! -f "$module_dir/disable" ] && [ ! -f "${box_path}/manual" ]; then
         if "$service_script" start >> "$run_log" 2>> "$err_log"; then
             "$iptables_script" enable >> "$run_log" 2>> "$err_log" || \
-                log Error "软重启恢复时重建防火墙规则失败."
+                log Error "Failed to rebuild firewall rules during soft reboot recovery."
         else
-            log Error "软重启恢复时启动核心失败."
+            core_start_failed=1
+            if ! "$iptables_script" disable >> "$run_log" 2>> "$err_log"; then
+                log Error "Failed to start ${bin_name} core during soft reboot recovery and failed to clean firewall rules on retry."
+            else
+                log Error "Failed to start ${bin_name} core during soft reboot recovery, firewall rules remain cleared."
+            fi
         fi
     elif [ -f "$module_dir/disable" ]; then
         "$iptables_script" disable >> "$run_log" 2>> "$err_log" || true
@@ -244,18 +258,22 @@ run_full_recovery() {
     write_session_marker
     current_token=$(framework_session_token)
     printf '%s\n' "$current_token" > "${state_dir}/recovered.session" 2>/dev/null
-    log Info "软重启恢复完成 (session=${current_token})."
+    if [ "$core_start_failed" -eq 1 ]; then
+        log Warn "Soft reboot recovery finished, but ${bin_name} core failed to start."
+    else
+        log Info "Soft reboot recovery complete, session ${current_token}."
+    fi
     return 0
 }
 
 case "$mode" in
     netd)
-        acquire_lock 10 || { log Info "已有恢复流程运行，跳过 netd 恢复."; exit 0; }
+        acquire_lock 10 || { log Info "Recovery already running, skipping netd recovery."; exit 0; }
         trap 'cleanup_lock' 0 1 2 15
         run_netd_recovery
         ;;
     full|*)
-        acquire_lock 120 || { log Warn "等待恢复锁超时，放弃本次恢复."; exit 1; }
+        acquire_lock 120 || { log Warn "Recovery lock wait timed out, aborting recovery."; exit 1; }
         trap 'cleanup_lock' 0 1 2 15
         run_full_recovery
         rc=$?

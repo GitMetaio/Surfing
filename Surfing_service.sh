@@ -14,6 +14,8 @@ SCRIPTS_DIR="/data/adb/box_bll/scripts"
 BIN_DIR="/data/adb/box_bll/bin"
 
 [ -f "${SCRIPTS_DIR}/box.config" ] && . "${SCRIPTS_DIR}/box.config"
+. "${SCRIPTS_DIR}/box.cgroup"
+escape_app_cgroup
 state_dir="${state_dir:-/dev/.surfing}"
 . "${SCRIPTS_DIR}/box.session"
 WATCHERS_LIB_ONLY=1

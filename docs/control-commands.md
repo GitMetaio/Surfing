@@ -100,13 +100,16 @@ su -c '/data/adb/box_bll/scripts/box.service status'
 | 命令 | 语义 |
 |---|---|
 | `start` | 启动核心并等待 socket 就绪，不构建规则 |
-| `stop` | 停止核心进程，不清理规则 |
-| `restart` | 停止后重新启动核心，不重建规则 |
+| `stop` | 停止核心进程，不清理规则（写入受控停止标记） |
+| `restart` | 停止后重新启动核心，启动失败时自动清理防火墙规则 |
 | `status` | 输出 PID、UID/GID、内存、CPU、运行时间 |
 
 > **注意**
 > `box.service stop` 只停核心，不会自动清理 iptables
 > 临时暂停代理配合 `box.iptables disarm`，彻底关闭配合 `box.iptables disable` 或总开关文件
+>
+> 核心异常退出（非受控停止）由 `box_guard guard` 监听，先执行 `box.iptables disable` 清理残留规则，再自动拉起核心并重建防火墙规则，连续异常退出时会暂停自动重启
+> 模块禁用、manual 模式或受控停止时不会自动拉起核心，软重启恢复时也会先清理旧规则再启动核心
 
 ---
 
@@ -373,6 +376,8 @@ su -c '/data/adb/box_bll/scripts/net.control w force'
 6. `manual` 文件会阻止自动控制
 7. `settings global surfing` 只是状态标记，不是触发器
 8. APP 判断关闭成功主要看 API 下线，规则清理可能仍在后台收尾
+9. `box_guard guard` 在核心异常退出时清理防火墙规则并自动拉起核心，连续异常时暂停自动重启
+10. `box.recover` 完整恢复流程会先 `box.iptables disable`，核心启动失败时保持规则已清理
 
 ---
 

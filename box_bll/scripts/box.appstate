@@ -1,0 +1,42 @@
+#!/system/bin/sh
+export PATH="/data/adb/box_bll/bin:$PATH"
+
+[ "${1:-update}" = "update" ] || exit 0
+
+scripts=$(realpath "$0")
+scripts_dir=$(dirname "${scripts}")
+[ -f "${scripts_dir}/box.config" ] && . "${scripts_dir}/box.config"
+
+module_dir="/data/adb/modules/Surfing"
+config_dir="${scripts_dir}"
+
+command -v settings >/dev/null 2>&1 || exit 0
+command -v pm >/dev/null 2>&1 || exit 0
+pm path com.github.surfing >/dev/null 2>&1 || exit 0
+
+core_name="${bin_name:-clash}"
+core_pid=$(pidof "${core_name}" 2>/dev/null | awk '{print $1}')
+[ -n "${core_pid}" ] && [ -r "/proc/${core_pid}/stat" ] || exit 0
+
+boot_time=$(awk '/^btime /{print $2; exit}' /proc/stat 2>/dev/null)
+start_ticks=$(awk '{print $22}' "/proc/${core_pid}/stat" 2>/dev/null)
+[ -n "${boot_time}" ] && [ -n "${start_ticks}" ] || exit 0
+pid_time=$((boot_time + start_ticks / 100))
+
+config_path="${config_dir}/box.config"
+payload="$({
+    printf 'pid_time=%s\n' "${pid_time}"
+    awk '/^version=/{print; exit}' "${module_dir}/module.prop" 2>/dev/null
+    awk '/^(proxy_method|proxy_mode|ipv6)=/{print}' "${config_path}" 2>/dev/null
+} | tr '\n' '|')"
+[ -n "${payload}" ] || exit 0
+
+sync_id=$(date +%s)
+existing=$(settings get global surfing_sync_data 2>/dev/null)
+old_id="${existing%%|*}"
+if [ "ID=${sync_id}" = "${old_id}" ]; then
+    sync_id=$((sync_id + 1))
+fi
+
+settings put global surfing_sync_data "ID=${sync_id}|${payload}" >/dev/null 2>&1 || true
+exit 0

@@ -23,6 +23,8 @@
 #include <time.h>
 #include <unistd.h>
 
+void box_escape_app_cgroup(void);
+
 #define DEBOUNCE_MS 1000
 #define MAX_WAIT_MS 3000
 
@@ -145,7 +147,7 @@ static void resolve_scripts_dir(void) {
 static int acquire_lock(void) {
     char lock_path[PATH_MAX];
     snprintf(lock_path, sizeof(lock_path), "%s/addr_monitor.flock", g_state_dir);
-    int fd = open(lock_path, O_CREAT | O_RDWR, 0600);
+    int fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (fd < 0) return -1;
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
         close(fd);
@@ -288,6 +290,7 @@ static void reap_child(void) {
 }
 
 int box_addr_main(void) {
+    box_escape_app_cgroup();
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_signal;

@@ -634,7 +634,7 @@ static void log_thaw(long long uid, uint64_t prev, uint64_t sum, int thawed, int
 static int acquire_lock(void) {
     char lock_path[PATH_MAX];
     snprintf(lock_path, sizeof(lock_path), "%s/thaw_monitor.flock", g_state_dir);
-    int fd = open(lock_path, O_CREAT | O_RDWR, 0600);
+    int fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (fd < 0) return -1;
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
         close(fd);

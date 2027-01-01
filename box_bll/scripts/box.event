@@ -10,6 +10,8 @@ SCRIPTS_DIR=$(dirname "${SCRIPTS}")
 
 . "${SCRIPTS_DIR}/box.config"
 BUSYBOX="${box_path}/bin/busybox"
+. "${SCRIPTS_DIR}/box.cgroup"
+escape_app_cgroup
 
 WATCHERS_LIB_ONLY=1
 . "${SCRIPTS_DIR}/box.watchers"
@@ -31,7 +33,7 @@ log() {
 state_dir="${state_dir:-/dev/.surfing}"
 /system/bin/mkdir -p "${state_dir}" 2>/dev/null
 chmod 700 "${state_dir}" 2>/dev/null
-[ -w "${state_dir}" ] || log Warn "状态目录不可写: ${state_dir}"
+[ -w "${state_dir}" ] || log Warn "State directory not writable: ${state_dir}."
 
 . "${SCRIPTS_DIR}/service.lock"
 
@@ -55,48 +57,48 @@ service_control() {
 
     sleep 0.5
     service_lock 20 || {
-        log Error "服务控制锁等待超时，跳过本次事件."
+        log Error "Service control lock wait timed out, skipping event."
         return 1
     }
 
     if [ "${EVENT}" = "d" ] && [ -f "${disable_path}" ]; then
-        log Info "disable 标记已重新创建，跳过服务启动."
+        log Info "Disable marker recreated, skipping service start."
         service_unlock
         return 0
     fi
     if [ "${EVENT}" = "n" ] && [ ! -f "${disable_path}" ]; then
-        log Info "disable 标记已移除，跳过服务停止."
+        log Info "Disable marker removed, skipping service stop."
         service_unlock
         return 0
     fi
 
     if [ "${EVENT}" = "d" ]; then
-        log Info "正在启动 Surfing for Box 服务."
+        log Info "Starting Surfing for Box service."
         if ! "${SERVICE_PATH}" start >> "${RUN_LOG}" 2>> "${ERR_LOG}"; then
-            log Error "服务启动失败，取消规则构建."
+            log Error "Service start failed, canceling rule rebuild."
             service_unlock
             return 1
         fi
         "${TPROXY_PATH}" enable >> "${RUN_LOG}" 2>> "${ERR_LOG}"
         rc=$?
         if [ "$rc" -ne 0 ] && [ "$rc" -ne 75 ]; then
-            log Error "防火墙规则启用返回错误."
+            log Error "Firewall rule enable returned an error."
             service_unlock
             return 1
         fi
-        [ "$rc" -eq 75 ] && log Warn "规则构建中，稍后重试."
+        [ "$rc" -eq 75 ] && log Warn "Rule build in progress, retry later."
         service_unlock
         "${SCRIPTS_DIR}/net.control" w force >> "${RUN_LOG}" 2>> "${ERR_LOG}"
         return 0
     fi
 
-    log Warn "正在停止 Surfing for Box 服务."
+    log Warn "Stopping Surfing for Box service."
     "${SERVICE_PATH}" stop >> "${RUN_LOG}" 2>> "${ERR_LOG}"
     if [ -n "$(pidof "${bin_name}")" ]; then
-        log Error "服务停止后 ${bin_name} 仍在运行."
+        log Error "${bin_name} still running after service stop."
     fi
     if ! "${TPROXY_PATH}" disable >> "${RUN_LOG}" 2>> "${ERR_LOG}"; then
-        log Error "防火墙规则停止返回错误."
+        log Error "Firewall rule stop returned an error."
     fi
     rm -f "${state_dir}/wifi_bypassed"
     service_unlock
@@ -126,21 +128,21 @@ handle_hosts_event() {
                 fi
                 echo "$current_time" > "$lock_file"
                 
-                log Info "Hosts 已变动，正在执行重新映射."
+                log Info "Hosts changed, starting remap."
                 if unmount_system_hosts; then
                     if [ -f "$HOSTS_FILE" ]; then
                         if "${BUSYBOX}" mount -o bind "$HOSTS_FILE" "$SYSTEM_HOSTS" >/dev/null 2>&1; then
-                            log Info "Hosts 动态挂载成功."
+                            log Info "Hosts dynamic mount succeeded."
                         else
-                            log Error "Hosts 挂载失败."
+                            log Error "Hosts mount failed."
                         fi
                     fi
                 else
-                    log Error "Hosts 挂载失败."
+                    log Error "Hosts mount failed."
                 fi
                 ;;
             d)
-                log Warn "Hosts 文件已删除，正在还原系统原生状态."
+                log Warn "Hosts file removed, restoring system default state."
                 unmount_system_hosts
                 ;;
         esac
@@ -151,15 +153,15 @@ handle_hosts_event
 ensure_watcher() {
     local script="$1" target="$2"
     case "$target" in
-        netlink:*|daemon|events|addr) ;;
+        netlink:*|daemon|events|addr|guard) ;;
         *) [ -e "$target" ] || return 0 ;;
     esac
     watcher_running "$script" "$target" && return 0
-    log Warn "监听中断，执行自愈重建: ${target}"
+    log Warn "Watch interrupted, rebuilding watcher: ${target}."
     watcher_stop "$script" "$target" >/dev/null 2>&1
     sleep 1
     if watcher_start "$script" "$target"; then
-        log Info "守护进程已在后台重建运行."
+        log Info "Watcher daemon rebuilt in background."
     fi
 }
 

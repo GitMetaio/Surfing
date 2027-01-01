@@ -275,6 +275,7 @@ if [ -d "$BOX_BLL_PATH" ]; then
   pkill -f "box_monitor addr" 2>/dev/null
   pkill -f "box_monitor wake" 2>/dev/null
   pkill -f "box_monitor thaw" 2>/dev/null
+  pkill -f "box_guard guard" 2>/dev/null
   sleep 1
 fi
 
@@ -368,15 +369,18 @@ set_perm "$service_dir/Surfing_service.sh" 0 0 0700
 
 rm -f "$BOX_BLL_PATH/scripts/start" "$BOX_BLL_PATH/scripts/start.sh"
 chmod ugo+x "$BOX_BLL_PATH/scripts/"*
+ln -sf box_monitor "${BIN_PATH}/box_guard"
 
 if [ "$UPDATE_MODE" = "true" ]; then
   chmod 755 "${BIN_PATH}/box_monitor"
   if [ -x "${BIN_PATH}/busybox" ] && run_in_global_ns "${BIN_PATH}/busybox" true >/dev/null 2>&1; then
     "${BIN_PATH}/busybox" nsenter -t 1 -m "${BIN_PATH}/busybox" setsid "${BIN_PATH}/box_monitor" "events" >/dev/null 2>&1 &
     "${BIN_PATH}/busybox" nsenter -t 1 -m "${BIN_PATH}/busybox" setsid "${BIN_PATH}/box_monitor" "addr" >/dev/null 2>&1 &
+    "${BIN_PATH}/busybox" nsenter -t 1 -m "${BIN_PATH}/busybox" setsid "${BIN_PATH}/box_guard" "guard" >/dev/null 2>&1 &
   else
     "${BIN_PATH}/busybox" setsid "${BIN_PATH}/box_monitor" "events" >/dev/null 2>&1 &
     "${BIN_PATH}/busybox" setsid "${BIN_PATH}/box_monitor" "addr" >/dev/null 2>&1 &
+    "${BIN_PATH}/busybox" setsid "${BIN_PATH}/box_guard" "guard" >/dev/null 2>&1 &
   fi
   sleep 1
 fi

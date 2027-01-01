@@ -15,6 +15,8 @@ force=${2:-}
 [ "$events" != "w" ] && return
 
 . "${scripts_dir}/box.config"
+. "${scripts_dir}/box.cgroup"
+escape_app_cgroup
 
 export TZ=Asia/Shanghai
 
@@ -33,7 +35,7 @@ last_wifi_state_file="${variab_dir}/last_wifi_state"
 
 /system/bin/mkdir -p "${state_dir}" "${run_path}" 2>/dev/null
 chmod 700 "${state_dir}" 2>/dev/null
-[ -w "${state_dir}" ] || echo "状态目录不可写: ${state_dir}" >> "${ERR_LOG}" 2>/dev/null
+[ -w "${state_dir}" ] || echo "State directory not writable: ${state_dir}." >> "${ERR_LOG}" 2>/dev/null
 
 . "${scripts_dir}/service.lock"
 
@@ -275,23 +277,23 @@ log_msg() {
 log_current_config() {
     [ "$netfilt_logs" != "true" ] && return
     log_msg "[DEBUG] Current Configuration State:"
-    log_msg "        - bypass_via_iptables: [${bypass_via_iptables}]"
-    log_msg "        - enable_cellular_proxy: [${enable_cellular_proxy}]"
-    log_msg "        - enable_wifi_proxy: [${enable_wifi_proxy}]"
-    log_msg "        - enable_mac_filter: [${enable_mac_filter}]"
+    log_msg "        - bypass_via_iptables: ${bypass_via_iptables}"
+    log_msg "        - enable_cellular_proxy: ${enable_cellular_proxy}"
+    log_msg "        - enable_wifi_proxy: ${enable_wifi_proxy}"
+    log_msg "        - enable_mac_filter: ${enable_mac_filter}"
     if [ "$enable_mac_filter" = "true" ]; then
-        log_msg "        - use_wifi_list_mode: [${use_wifi_list_mode}]"
-        [ "$use_wifi_list_mode" = "blacklist" ] && log_msg "        - blacklist_wifi_macs: [${blacklist_wifi_macs}]"
-        [ "$use_wifi_list_mode" = "whitelist" ] && log_msg "        - whitelist_wifi_macs: [${whitelist_wifi_macs}]"
+        log_msg "        - use_wifi_list_mode: ${use_wifi_list_mode}"
+        [ "$use_wifi_list_mode" = "blacklist" ] && log_msg "        - blacklist_wifi_macs: ${blacklist_wifi_macs}"
+        [ "$use_wifi_list_mode" = "whitelist" ] && log_msg "        - whitelist_wifi_macs: ${whitelist_wifi_macs}"
     fi
-    log_msg "        - enable_ssid_filter: [${enable_ssid_filter}]"
+    log_msg "        - enable_ssid_filter: ${enable_ssid_filter}"
     if [ "$enable_ssid_filter" = "true" ]; then
-        log_msg "        - use_wifi_list_mode: [${use_wifi_list_mode}]"
-        [ "$use_wifi_list_mode" = "blacklist" ] && log_msg "        - blacklist_wifi_ssids: [${blacklist_wifi_ssids}]"
-        [ "$use_wifi_list_mode" = "whitelist" ] && log_msg "        - whitelist_wifi_ssids: [${whitelist_wifi_ssids}]"
+        log_msg "        - use_wifi_list_mode: ${use_wifi_list_mode}"
+        [ "$use_wifi_list_mode" = "blacklist" ] && log_msg "        - blacklist_wifi_ssids: ${blacklist_wifi_ssids}"
+        [ "$use_wifi_list_mode" = "whitelist" ] && log_msg "        - whitelist_wifi_ssids: ${whitelist_wifi_ssids}"
     fi
     if [ "$enable_ssid_filter" = "true" ] && [ "$enable_mac_filter" = "true" ]; then
-        log_msg "        - [WARN] Both SSID and MAC filters are enabled. SSID filter takes precedence."
+        log_msg "        - Warning: Both SSID and MAC filters are enabled, SSID filter takes precedence."
     fi
 }
 
@@ -331,7 +333,7 @@ bypass_stop_service() {
     fi
     log_msg "[DEBUG] Bypass activated: Stopping proxy service..."
     service_lock 20 || {
-        log_msg "[ERROR] Service lock timeout; bypass stop skipped."
+        log_msg "[ERROR] Service lock timeout, bypass stop skipped."
         return 1
     }
     "${scripts_dir}/box.service" stop >> "${RUN_LOG}" 2>> "${ERR_LOG}"
@@ -346,7 +348,7 @@ bypass_stop_service() {
         return 0
     fi
     service_unlock
-    log_msg "[ERROR] Failed to disarm proxy rules; bypass stop incomplete."
+    log_msg "[ERROR] Failed to disarm proxy rules, bypass stop incomplete."
     return 1
 }
 
@@ -358,16 +360,16 @@ schedule_wifi_recheck() {
 bypass_resume_service() {
     if [ -f "$disable_file" ] || [ -f "${box_path}/manual" ]; then
         rm -f "${variab_dir}/wifi_bypassed"
-        log_msg "[INFO] Module disabled by user (or manual mode); skip auto start."
+        log_msg "[INFO] Module disabled by user or manual mode, skipping auto start."
         return 0
     fi
     if [ "$from_iptables" = "1" ]; then
         rm -f "${variab_dir}/wifi_bypassed"
-        log_msg "[DEBUG] Rules were just applied by box.iptables; skip recursive enable."
+        log_msg "[DEBUG] Rules were just applied by box.iptables, skip recursive enable."
         return 0
     fi
     service_lock 20 || {
-        log_msg "[ERROR] Service lock timeout; bypass resume skipped."
+        log_msg "[ERROR] Service lock timeout, bypass resume skipped."
         return 1
     }
     rm -f "${state_dir}/iptables_disabled"
@@ -395,7 +397,7 @@ bypass_resume_service() {
     fi
     service_unlock
     if [ "$rc" -eq 75 ]; then
-        log_msg "[ERROR] Rule build busy; retry later."
+        log_msg "[ERROR] Rule build busy, retry later."
     else
         log_msg "[ERROR] Proxy rules failed to resume."
     fi
@@ -415,7 +417,7 @@ restore_proxy_after_control_disabled() {
 
     if [ "$has_rules" -eq 1 ]; then
         if ! "${BOX_IPTABLES}" bypass-disable >> "${RUN_LOG}" 2>> "${ERR_LOG}"; then
-            log_msg "[ERROR] Failed to clear bypass rules; retry on next event."
+            log_msg "[ERROR] Failed to clear bypass rules, retry on next event."
             return 1
         fi
     fi
@@ -433,7 +435,7 @@ restore_proxy_after_control_disabled() {
     if [ -f "$disable_file" ] || [ -f "${box_path}/manual" ] \
         || [ "$(settings get global surfing 2>/dev/null)" = "0" ]; then
         rm -f "$marker"
-        log_msg "[INFO] Service intentionally stopped; skip auto start."
+        log_msg "[INFO] Service intentionally stopped, skip auto start."
         return 0
     fi
 
@@ -458,7 +460,7 @@ apply_wifi_bypass() {
         if [ -f "${variab_dir}/wifi_bypassed" ] && bypass_rules_present; then
             return 0
         fi
-        [ -f "${variab_dir}/wifi_bypassed" ] && log_msg "[WARN] Bypass marker present but rules missing; re-injecting."
+        [ -f "${variab_dir}/wifi_bypassed" ] && log_msg "[WARN] Bypass marker present but rules missing, re-injecting."
         log_msg "[DEBUG] Bypass activated: Injecting Iptables rules..."
         if "${BOX_IPTABLES}" bypass-enable >> "${RUN_LOG}" 2>> "${ERR_LOG}"; then
             touch "${variab_dir}/wifi_bypassed"
@@ -529,7 +531,7 @@ check_module_service() {
         else
             log_msg ""
             log_msg "[INFO] Network status changed!"
-            log_msg "[INFO] WiFi Connected - SSID: [${ssid}], MAC: [${bssid}], IP: [${current_ip:-"Allocating..."}]"
+            log_msg "[INFO] WiFi Connected - SSID: ${ssid}, MAC: ${bssid}, IP: ${current_ip:-\"Allocating...\"}."
             log_current_config
         fi
         printf "mac:%s\nip:%s\n" "$bssid" "$current_ip" > "$last_wifi_state_file"
@@ -541,7 +543,7 @@ check_module_service() {
         fi
 
         if [ "$enable_ssid_filter" = "true" ] && [ "$enable_mac_filter" = "true" ]; then
-            log_msg "[WARN] Both SSID and MAC filters are enabled. SSID filter takes precedence; MAC filter has been disabled."
+            log_msg "[WARN] Both SSID and MAC filters are enabled. SSID filter takes precedence, MAC filter has been disabled."
             enable_mac_filter="false"
         fi
 

@@ -4,9 +4,10 @@
 int box_events_main(void);
 int box_addr_main(void);
 int box_thaw_main(void);
+int box_guard_main(void);
 
 static void usage(const char *prog) {
-    fprintf(stderr, "Usage: %s {events|addr|thaw}\n", prog);
+    fprintf(stderr, "Usage: %s {events|addr|thaw|guard}\n", prog);
 }
 
 int main(int argc, char **argv) {
@@ -23,6 +24,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "thaw") == 0) {
         return box_thaw_main();
+    }
+    if (strcmp(argv[1], "guard") == 0) {
+        return box_guard_main();
     }
 
     fprintf(stderr, "Unknown mode: %s\n", argv[1]);
