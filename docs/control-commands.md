@@ -533,8 +533,9 @@ su -c '/data/adb/box_bll/scripts/box.watchers status'
 
 | 进程 | 作用 |
 |---|---|
-| `box_monitor events` | 监听模块目录、hosts 目录、`/data/misc/net`、`/data/misc/net/rt_tables` 事件，触发 `box.event`、`net.event`、`net.control`，同时监听 `system_server` 和 `netd` 退出并触发 `box.recover` |
-| `box_monitor addr` | 监听 netlink 地址变化，防抖后执行 `net.event w netlink:addr`，开启 `enable_network_service_control` 后再执行 `net.control w` |
+| `box_monitor events` | 监听模块目录、hosts 目录、`/data/misc/net`、`/data/misc/net/rt_tables` 事件；`/data/misc/net` 变更由内置原生 C 同步引擎直接执行（不拉起 `/system/bin/sh`），未开启 `enable_network_service_control` 且无旁路残留时跳过 `net.control`，仅在 `disable`/`hosts` 变动或守护缺失时触发 `box.event`，并监听 `system_server` 和 `netd` 退出以触发 `box.recover` |
+| `box_monitor addr` | 监听 netlink 地址变化，防抖后由内置原生 C 同步引擎直接完成地址签名、防回环 `iptables-restore`/`iptables` 同步、HTTP `DELETE /connections`、`ipv6-refresh` 与 `check-fast`（正常切网零 Shell 拉起）；仅在规则损坏需 `repair` 或启用 `enable_network_service_control` 时才调用脚本 |
+| `box_monitor net-sync` | 手动触发一次原生 C 切网同步（支持 `--force` 参数跳过 2 秒节流） |
 | `box_guard guard` | 监听内核异常退出，清理残留规则并自动拉起内核，连续异常时暂停自动重启 |
 
 `system_server` 退出触发 `box.recover full`，`netd` 退出触发 `box.recover netd`

@@ -182,12 +182,12 @@ static void hold_wake_lock_briefly(void) {
         return;
     }
     if (pid == 0) {
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGHUP, SIG_DFL);
         if (g_lock_fd >= 0) close(g_lock_fd);
-        char cmd[192];
-        snprintf(cmd, sizeof(cmd),
-                 "/system/bin/sleep %d; echo %s > " WAKE_UNLOCK_PATH,
-                 WAKE_LOCK_SECONDS, name);
-        execl("/system/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        struct timespec req = { .tv_sec = WAKE_LOCK_SECONDS, .tv_nsec = 0 };
+        while (nanosleep(&req, &req) < 0 && errno == EINTR) {}
         release_wake_lock_name(name);
         _exit(0);
     }
