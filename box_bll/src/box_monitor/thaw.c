@@ -88,6 +88,9 @@ static char g_run_path[PATH_MAX] = "/data/adb/box_bll/run";
 static char g_state_dir[PATH_MAX] = "/dev/.surfing";
 static char g_pid_path[PATH_MAX];
 static int g_lock_fd = -1;
+static char g_wake_lock_name[64];
+static int g_wake_lock_active = 0;
+static long long g_wake_lock_expire_ms = 0;
 
 static sum_entry *g_sums;
 static size_t g_sums_count;
@@ -155,14 +158,31 @@ static void release_wake_lock_name(const char *name) {
     char buf[96];
     int n = snprintf(buf, sizeof(buf), "%s\n", name);
     if (n > 0) {
-        ssize_t ignored = write(fd, buf, (size_t)n);
+        size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
+        ssize_t ignored = write(fd, buf, len);
         (void)ignored;
     }
     close(fd);
 }
 
+static void maybe_release_wake_lock(int force) {
+    if (!g_wake_lock_active) return;
+    if (!force && boot_millis() < g_wake_lock_expire_ms) return;
+    release_wake_lock_name(g_wake_lock_name);
+    g_wake_lock_active = 0;
+    g_wake_lock_expire_ms = 0;
+    g_wake_lock_name[0] = '\0';
+}
+
 static void hold_wake_lock_briefly(void) {
     static unsigned long seq;
+    long long expire_ms = boot_millis() + (long long)WAKE_LOCK_SECONDS * 1000;
+
+    if (g_wake_lock_active) {
+        g_wake_lock_expire_ms = expire_ms;
+        return;
+    }
+
     char name[64];
     snprintf(name, sizeof(name), "surfing_thaw_%d_%lu", (int)getpid(), ++seq);
 
@@ -170,27 +190,15 @@ static void hold_wake_lock_briefly(void) {
     if (fd < 0) return;
     char buf[96];
     int n = snprintf(buf, sizeof(buf), "%s\n", name);
-    if (n <= 0 || write(fd, buf, (size_t)n) != (ssize_t)n) {
+    if (n <= 0 || (size_t)n >= sizeof(buf) || write(fd, buf, (size_t)n) != (ssize_t)n) {
         close(fd);
         return;
     }
     close(fd);
 
-    pid_t pid = fork();
-    if (pid < 0) {
-        release_wake_lock_name(name);
-        return;
-    }
-    if (pid == 0) {
-        signal(SIGTERM, SIG_DFL);
-        signal(SIGINT, SIG_DFL);
-        signal(SIGHUP, SIG_DFL);
-        if (g_lock_fd >= 0) close(g_lock_fd);
-        struct timespec req = { .tv_sec = WAKE_LOCK_SECONDS, .tv_nsec = 0 };
-        while (nanosleep(&req, &req) < 0 && errno == EINTR) {}
-        release_wake_lock_name(name);
-        _exit(0);
-    }
+    snprintf(g_wake_lock_name, sizeof(g_wake_lock_name), "%s", name);
+    g_wake_lock_active = 1;
+    g_wake_lock_expire_ms = expire_ms;
 }
 
 static void *xrealloc(void *ptr, size_t size) {
@@ -704,9 +712,16 @@ int box_thaw_main(void) {
         }
         if (warmup > 0) warmup--;
 
-        sleep_until_ms(boot_millis() + POLL_INTERVAL_MS);
+        maybe_release_wake_lock(0);
+
+        long long next_ms = boot_millis() + POLL_INTERVAL_MS;
+        if (g_wake_lock_active && g_wake_lock_expire_ms < next_ms) {
+            next_ms = g_wake_lock_expire_ms;
+        }
+        sleep_until_ms(next_ms);
     }
 
+    maybe_release_wake_lock(1);
     close(lock_fd);
     g_lock_fd = -1;
     if (g_pid_path[0]) unlink(g_pid_path);

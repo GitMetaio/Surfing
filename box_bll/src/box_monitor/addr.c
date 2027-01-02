@@ -205,7 +205,7 @@ static int event_is_relevant(const struct nlmsghdr *nlh) {
 }
 
 static int handle_netlink(int fd) {
-    char buf[8192];
+    _Alignas(struct nlmsghdr) char buf[8192];
     for (;;) {
         ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
         if (n < 0) {
@@ -238,6 +238,7 @@ static int spawn_sync(void) {
         signal(SIGTERM, SIG_DFL);
         signal(SIGINT, SIG_DFL);
         signal(SIGHUP, SIG_DFL);
+        signal(SIGPIPE, SIG_IGN);
 
         if (g_lock_fd >= 0) {
             close(g_lock_fd);
@@ -259,6 +260,7 @@ static int spawn_sync(void) {
         int rc = box_net_sync_run(g_scripts_dir, 1);
 
         if (box_net_control_needed(g_scripts_dir)) {
+            signal(SIGPIPE, SIG_DFL);
             char path[PATH_MAX];
             snprintf(path, sizeof(path), "%s/net.control", g_scripts_dir);
             char *argv[] = { path, "w", NULL };

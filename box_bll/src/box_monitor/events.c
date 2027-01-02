@@ -273,6 +273,7 @@ static int spawn_handler(int target_idx, watch_target_t *target) {
         signal(SIGTERM, SIG_DFL);
         signal(SIGINT, SIG_DFL);
         signal(SIGHUP, SIG_DFL);
+        signal(SIGPIPE, SIG_IGN);
         close_parent_event_fds();
 
         int devnull = open("/dev/null", O_RDWR);
@@ -293,6 +294,11 @@ static int spawn_handler(int target_idx, watch_target_t *target) {
                 _exit(0);
             }
         }
+
+        if (!target->script || !target->script[0]) {
+            _exit(1);
+        }
+        signal(SIGPIPE, SIG_DFL);
 
         char script_path[PATH_MAX];
         snprintf(script_path, sizeof(script_path), "%s/%s", g_scripts_dir, target->script);
@@ -361,7 +367,9 @@ static void ensure_watches(int inotify_fd, int *missing) {
             } else if (i == TARGET_MODULE) {
                 sync_disable_state(target, 1);
             } else if (i == TARGET_HOSTS) {
-                schedule_event(target, 'e', 1, "");
+                if (!box_watchers_alive(g_scripts_dir)) {
+                    schedule_event(target, 'e', 1, "");
+                }
             } else {
                 schedule_event(target, 'w', 10, "");
             }
@@ -457,7 +465,9 @@ static int handle_inotify(int inotify_fd) {
 
             if (ev->mask & IN_Q_OVERFLOW) {
                 sync_disable_state(&g_targets[TARGET_MODULE], 1);
-                schedule_event(&g_targets[TARGET_HOSTS], 'e', 1, "");
+                if (!box_watchers_alive(g_scripts_dir)) {
+                    schedule_event(&g_targets[TARGET_HOSTS], 'e', 1, "");
+                }
                 schedule_event(&g_targets[TARGET_NET], 'w', 10, "");
                 schedule_event(&g_targets[TARGET_RT_TABLES], 'w', 10, "");
                 continue;

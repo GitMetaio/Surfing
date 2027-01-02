@@ -47,8 +47,9 @@
 
 #define MAX_LIST_ITEMS 64
 #define MAX_ITEM_LEN 64
-#define MAX_ADDRS 256
+#define MAX_ADDRS_LIMIT 4096
 #define MAX_IFACES 128
+#define REPAIR_LIMIT 1
 
 typedef struct {
     char scripts_dir[PATH_MAX];
@@ -74,17 +75,39 @@ typedef struct {
 } sync_config_t;
 
 typedef struct {
-    char all[MAX_ADDRS][64];
+    char (*all)[64];
     size_t all_count;
-    char v4[MAX_ADDRS][64];
+    size_t all_cap;
+    char (*v4)[64];
     size_t v4_count;
-    char v6[MAX_ADDRS][64];
+    size_t v4_cap;
+    char (*v6)[64];
     size_t v6_count;
+    size_t v6_cap;
     char global_v4_ifaces[MAX_IFACES][IFNAMSIZ];
     size_t global_v4_iface_count;
     char global_v6_ifaces[MAX_IFACES][IFNAMSIZ];
     size_t global_v6_iface_count;
 } addr_snapshot_t;
+
+static void snap_init(addr_snapshot_t *snap) {
+    memset(snap, 0, sizeof(*snap));
+}
+
+static void snap_reset(addr_snapshot_t *snap) {
+    snap->all_count = 0;
+    snap->v4_count = 0;
+    snap->v6_count = 0;
+    snap->global_v4_iface_count = 0;
+    snap->global_v6_iface_count = 0;
+}
+
+static void snap_free(addr_snapshot_t *snap) {
+    free(snap->all);
+    free(snap->v4);
+    free(snap->v6);
+    memset(snap, 0, sizeof(*snap));
+}
 
 typedef struct {
     char *data;
@@ -286,9 +309,13 @@ static void trim_crlf(char *s) {
 }
 
 static int read_small_file(const char *path, char *buf, size_t buf_size) {
+    if (!buf || buf_size == 0) return -1;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
-    ssize_t n = read(fd, buf, buf_size - 1);
+    ssize_t n;
+    do {
+        n = read(fd, buf, buf_size - 1);
+    } while (n < 0 && errno == EINTR);
     close(fd);
     if (n < 0) return -1;
     buf[n] = '\0';
@@ -397,14 +424,32 @@ static int is_digits_only(const char *s) {
     return 1;
 }
 
+static int proc_is_zombie(const char *pid_str) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%s/stat", pid_str);
+    char buf[512];
+    if (read_small_file(path, buf, sizeof(buf)) <= 0) return 1;
+    char *rparen = strrchr(buf, ')');
+    if (!rparen || rparen[1] != ' ' || !rparen[2]) return 1;
+    char st = rparen[2];
+    return (st == 'Z' || st == 'X' || st == 'x');
+}
+
 static int proc_is_alive_and_matches(pid_t pid, const char *tok1, const char *tok2) {
     if (pid <= 0) return 0;
+    char pid_str[32];
+    snprintf(pid_str, sizeof(pid_str), "%d", (int)pid);
+    if (proc_is_zombie(pid_str)) return 0;
+
     char path[64];
-    snprintf(path, sizeof(path), "/proc/%d/cmdline", (int)pid);
+    snprintf(path, sizeof(path), "/proc/%s/cmdline", pid_str);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
     char buf[512];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    ssize_t n;
+    do {
+        n = read(fd, buf, sizeof(buf) - 1);
+    } while (n < 0 && errno == EINTR);
     close(fd);
     if (n <= 0) return 0;
     for (ssize_t i = 0; i < n; i++) {
@@ -433,13 +478,16 @@ static int proc_exists_by_name(const char *name) {
         int fd = open(path, O_RDONLY | O_CLOEXEC);
         if (fd >= 0) {
             char arg0[256];
-            ssize_t n = read(fd, arg0, sizeof(arg0) - 1);
+            ssize_t n;
+            do {
+                n = read(fd, arg0, sizeof(arg0) - 1);
+            } while (n < 0 && errno == EINTR);
             close(fd);
             if (n > 0) {
                 arg0[n] = '\0';
                 char *base = strrchr(arg0, '/');
                 base = base ? base + 1 : arg0;
-                if (strcmp(base, name) == 0) {
+                if (strcmp(base, name) == 0 && !proc_is_zombie(ent->d_name)) {
                     found = 1;
                     break;
                 }
@@ -448,7 +496,8 @@ static int proc_exists_by_name(const char *name) {
 
         snprintf(path, sizeof(path), "/proc/%d/comm", (int)pid);
         char comm[64];
-        if (read_small_file(path, comm, sizeof(comm)) > 0 && strcmp(comm, name) == 0) {
+        if (read_small_file(path, comm, sizeof(comm)) > 0 &&
+            strcmp(comm, name) == 0 && !proc_is_zombie(ent->d_name)) {
             found = 1;
             break;
         }
@@ -457,7 +506,8 @@ static int proc_exists_by_name(const char *name) {
     return found;
 }
 
-static int proc_exists_matching_cmdline(const char *needle1, const char *needle2) {
+static int proc_exists_matching_argv(const char *exe_base, const char *arg1) {
+    if (!exe_base || !exe_base[0]) return 0;
     DIR *dir = opendir("/proc");
     if (!dir) return 0;
 
@@ -470,20 +520,43 @@ static int proc_exists_matching_cmdline(const char *needle1, const char *needle2
         int fd = open(path, O_RDONLY | O_CLOEXEC);
         if (fd < 0) continue;
         char buf[512];
-        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        ssize_t n;
+        do {
+            n = read(fd, buf, sizeof(buf) - 1);
+        } while (n < 0 && errno == EINTR);
         close(fd);
         if (n <= 0) continue;
-        for (ssize_t i = 0; i < n; i++) {
-            if (buf[i] == '\0') buf[i] = ' ';
-        }
         buf[n] = '\0';
-        if (strstr(buf, needle1) && (!needle2 || strstr(buf, needle2))) {
+
+        size_t len0 = strnlen(buf, (size_t)n);
+        if (len0 == 0) continue;
+        const char *base = strrchr(buf, '/');
+        base = base ? base + 1 : buf;
+        if (strcmp(base, exe_base) != 0) continue;
+
+        if (!arg1 || !arg1[0]) {
+            if (!proc_is_zombie(ent->d_name)) {
+                found = 1;
+                break;
+            }
+            continue;
+        }
+        if (len0 + 1 >= (size_t)n) continue;
+        const char *a1 = buf + len0 + 1;
+        size_t len1 = strnlen(a1, (size_t)n - len0 - 1);
+        if (len1 > 0 && strcmp(a1, arg1) == 0 && !proc_is_zombie(ent->d_name)) {
             found = 1;
             break;
         }
     }
     closedir(dir);
     return found;
+}
+
+static long long mono_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
 static long read_uptime_sec(void) {
@@ -499,6 +572,15 @@ static long read_uptime_sec(void) {
 }
 
 /* ---------- direct execv subprocess runner (NEVER invokes /system/bin/sh) ---------- */
+
+static void move_fd_above_stdio(int *fdp) {
+    if (!fdp || *fdp < 0 || *fdp > STDERR_FILENO) return;
+    int nfd = fcntl(*fdp, F_DUPFD_CLOEXEC, 3);
+    if (nfd >= 0) {
+        close(*fdp);
+        *fdp = nfd;
+    }
+}
 
 static int run_exec(char *const argv[], const char *stdin_data, size_t stdin_len,
                     char *stdout_buf, size_t stdout_cap, size_t *stdout_len_out) {
@@ -527,26 +609,34 @@ static int run_exec(char *const argv[], const char *stdin_data, size_t stdin_len
         signal(SIGHUP, SIG_DFL);
         signal(SIGPIPE, SIG_DFL);
 
-        int devnull = open("/dev/null", O_RDWR);
-        if (stdin_data) {
-            dup2(in_pipe[0], STDIN_FILENO);
+        int in_fd = in_pipe[0];
+        int out_fd = out_pipe[1];
+        if (in_pipe[1] >= 0) close(in_pipe[1]);
+        if (out_pipe[0] >= 0) close(out_pipe[0]);
+
+        move_fd_above_stdio(&in_fd);
+        move_fd_above_stdio(&out_fd);
+
+        int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
+        move_fd_above_stdio(&devnull);
+
+        if (in_fd >= 0) {
+            dup2(in_fd, STDIN_FILENO);
         } else if (devnull >= 0) {
             dup2(devnull, STDIN_FILENO);
         }
-        if (stdout_buf && stdout_cap > 0) {
-            dup2(out_pipe[1], STDOUT_FILENO);
+        if (out_fd >= 0) {
+            dup2(out_fd, STDOUT_FILENO);
         } else if (devnull >= 0) {
             dup2(devnull, STDOUT_FILENO);
         }
         if (devnull >= 0) {
             dup2(devnull, STDERR_FILENO);
-            if (devnull > STDERR_FILENO) close(devnull);
         }
 
-        if (in_pipe[0] >= 0) close(in_pipe[0]);
-        if (in_pipe[1] >= 0) close(in_pipe[1]);
-        if (out_pipe[0] >= 0) close(out_pipe[0]);
-        if (out_pipe[1] >= 0) close(out_pipe[1]);
+        if (in_fd > STDERR_FILENO) close(in_fd);
+        if (out_fd > STDERR_FILENO) close(out_fd);
+        if (devnull > STDERR_FILENO) close(devnull);
 
         execv(argv[0], argv);
         _exit(127);
@@ -556,6 +646,11 @@ static int run_exec(char *const argv[], const char *stdin_data, size_t stdin_len
     if (out_pipe[1] >= 0) close(out_pipe[1]);
 
     if (stdin_data && in_pipe[1] >= 0) {
+        struct sigaction sa_ign, sa_old;
+        memset(&sa_ign, 0, sizeof(sa_ign));
+        sa_ign.sa_handler = SIG_IGN;
+        int sig_saved = (sigaction(SIGPIPE, &sa_ign, &sa_old) == 0);
+
         size_t off = 0;
         while (off < stdin_len) {
             ssize_t n = write(in_pipe[1], stdin_data + off, stdin_len - off);
@@ -566,6 +661,7 @@ static int run_exec(char *const argv[], const char *stdin_data, size_t stdin_len
             off += (size_t)n;
         }
         close(in_pipe[1]);
+        if (sig_saved) sigaction(SIGPIPE, &sa_old, NULL);
     }
 
     size_t got = 0;
@@ -593,6 +689,67 @@ static int run_exec(char *const argv[], const char *stdin_data, size_t stdin_len
         close(out_pipe[0]);
     }
     if (stdout_len_out) *stdout_len_out = got;
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return -1;
+}
+
+typedef void (*stream_line_cb_t)(const char *line, void *ctx);
+
+static int run_exec_stream_lines(char *const argv[], stream_line_cb_t cb, void *ctx) {
+    int out_pipe[2] = { -1, -1 };
+    if (pipe2(out_pipe, O_CLOEXEC) != 0) return -1;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        return -1;
+    }
+
+    if (pid == 0) {
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGHUP, SIG_DFL);
+        signal(SIGPIPE, SIG_DFL);
+
+        int out_fd = out_pipe[1];
+        close(out_pipe[0]);
+        move_fd_above_stdio(&out_fd);
+
+        int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
+        move_fd_above_stdio(&devnull);
+
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDERR_FILENO);
+        }
+        dup2(out_fd, STDOUT_FILENO);
+
+        if (out_fd > STDERR_FILENO) close(out_fd);
+        if (devnull > STDERR_FILENO) close(devnull);
+
+        execv(argv[0], argv);
+        _exit(127);
+    }
+
+    close(out_pipe[1]);
+    FILE *f = fdopen(out_pipe[0], "r");
+    if (f) {
+        char *line = NULL;
+        size_t cap = 0;
+        while (getline(&line, &cap, f) > 0) {
+            if (cb) cb(line, ctx);
+        }
+        free(line);
+        fclose(f);
+    } else {
+        close(out_pipe[0]);
+    }
 
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) {
@@ -635,8 +792,13 @@ static void parse_scalar_line(const char *line, const char *key,
 
     const char *box_var = "${box_path}";
     size_t box_var_len = strlen(box_var);
+    const char *box_var2 = "$box_path";
+    size_t box_var2_len = strlen(box_var2);
     if (strncmp(value, box_var, box_var_len) == 0) {
         snprintf(out, out_size, "%s%s", box_path, value + box_var_len);
+    } else if (strncmp(value, box_var2, box_var2_len) == 0 &&
+               (value[box_var2_len] == '\0' || value[box_var2_len] == '/')) {
+        snprintf(out, out_size, "%s%s", box_path, value + box_var2_len);
     } else {
         snprintf(out, out_size, "%s", value);
     }
@@ -751,12 +913,18 @@ static void load_sync_config(sync_config_t *cfg, const char *scripts_dir) {
     free(line);
     fclose(f);
 
-    if (!cfg->fake_ip_range6[0]) {
-        snprintf(cfg->fake_ip_range6, sizeof(cfg->fake_ip_range6), "fdfe:dcba:9876::/64");
-    }
-    if (!cfg->state_dir[0]) {
-        snprintf(cfg->state_dir, sizeof(cfg->state_dir), "/dev/.surfing");
-    }
+    if (!cfg->box_path[0]) snprintf(cfg->box_path, sizeof(cfg->box_path), "/data/adb/box_bll");
+    if (!cfg->run_path[0]) snprintf(cfg->run_path, sizeof(cfg->run_path), "%s/run", cfg->box_path);
+    if (!cfg->state_dir[0]) snprintf(cfg->state_dir, sizeof(cfg->state_dir), "/dev/.surfing");
+    if (!cfg->bin_name[0]) snprintf(cfg->bin_name, sizeof(cfg->bin_name), "clash");
+    if (!cfg->ipv6[0]) snprintf(cfg->ipv6, sizeof(cfg->ipv6), "enable");
+    if (!cfg->proxy_method[0]) snprintf(cfg->proxy_method, sizeof(cfg->proxy_method), "TPROXY");
+    if (!cfg->proxy_mode[0]) snprintf(cfg->proxy_mode, sizeof(cfg->proxy_mode), "blacklist");
+    if (!cfg->tproxy_port[0]) snprintf(cfg->tproxy_port, sizeof(cfg->tproxy_port), "1536");
+    if (!cfg->redir_port[0]) snprintf(cfg->redir_port, sizeof(cfg->redir_port), "7891");
+    if (!cfg->clash_dns_port[0]) snprintf(cfg->clash_dns_port, sizeof(cfg->clash_dns_port), "1053");
+    if (!cfg->fake_ip_range6[0]) snprintf(cfg->fake_ip_range6, sizeof(cfg->fake_ip_range6), "fdfe:dcba:9876::/64");
+    if (!cfg->tun_device[0]) snprintf(cfg->tun_device, sizeof(cfg->tun_device), "Meta");
 }
 
 /* ---------- iptables.lock.d (shared with box.iptables) ---------- */
@@ -818,14 +986,24 @@ static void iptables_lock_release(const sync_config_t *cfg) {
 
 /* ---------- Netlink RTM_GETADDR local address enumeration ---------- */
 
-static void add_unique_str64(char arr[MAX_ADDRS][64], size_t *cnt, const char *val) {
-    for (size_t i = 0; i < *cnt; i++) {
-        if (strcmp(arr[i], val) == 0) return;
+static int vec_push_str64(char (**arr)[64], size_t *cnt, size_t *cap, const char *val, int unique) {
+    if (unique) {
+        for (size_t i = 0; i < *cnt; i++) {
+            if (strcmp((*arr)[i], val) == 0) return 0;
+        }
     }
-    if (*cnt < MAX_ADDRS) {
-        snprintf(arr[*cnt], 64, "%s", val);
-        (*cnt)++;
+    if (*cnt >= MAX_ADDRS_LIMIT) return -1;
+    if (*cnt == *cap) {
+        size_t new_cap = *cap ? (*cap * 2) : 64;
+        if (new_cap > MAX_ADDRS_LIMIT) new_cap = MAX_ADDRS_LIMIT;
+        char (*p)[64] = realloc(*arr, new_cap * sizeof(*p));
+        if (!p) return -1;
+        *arr = p;
+        *cap = new_cap;
     }
+    snprintf((*arr)[*cnt], 64, "%s", val);
+    (*cnt)++;
+    return 0;
 }
 
 static void add_unique_iface(char arr[MAX_IFACES][IFNAMSIZ], size_t *cnt, const char *ifname) {
@@ -851,125 +1029,157 @@ static int cmp_str64(const void *a, const void *b) {
 }
 
 static int collect_netlink_addrs(addr_snapshot_t *snap) {
-    memset(snap, 0, sizeof(*snap));
+    for (int attempt = 0; attempt < 3; attempt++) {
+        snap_reset(snap);
 
-    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
-    if (fd < 0) return -1;
+        int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+        if (fd < 0) return -1;
 
-    struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-    struct sockaddr_nl sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.nl_family = AF_NETLINK;
-    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
-        close(fd);
-        return -1;
-    }
-
-    struct {
-        struct nlmsghdr nlh;
-        struct ifaddrmsg ifa;
-    } req;
-    memset(&req, 0, sizeof(req));
-    req.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(req.ifa));
-    req.nlh.nlmsg_type = RTM_GETADDR;
-    req.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
-    req.nlh.nlmsg_seq = 1;
-    req.ifa.ifa_family = AF_UNSPEC;
-
-    if (send(fd, &req, req.nlh.nlmsg_len, 0) < 0) {
-        close(fd);
-        return -1;
-    }
-
-    char buf[32768];
-    int done = 0;
-    while (!done) {
-        ssize_t n = recv(fd, buf, sizeof(buf), 0);
-        if (n < 0) {
-            if (errno == EINTR) continue;
+        struct sockaddr_nl sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.nl_family = AF_NETLINK;
+        if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
             close(fd);
             return -1;
         }
-        if (n == 0) break;
 
-        int remaining = (int)n;
-        struct nlmsghdr *nlh = (struct nlmsghdr *)buf;
-        while (NLMSG_OK(nlh, (unsigned int)remaining)) {
-            if (nlh->nlmsg_type == NLMSG_DONE) {
-                done = 1;
+        uint32_t req_seq = (uint32_t)(attempt + 1);
+        struct {
+            struct nlmsghdr nlh;
+            struct ifaddrmsg ifa;
+        } req;
+        memset(&req, 0, sizeof(req));
+        req.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(req.ifa));
+        req.nlh.nlmsg_type = RTM_GETADDR;
+        req.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+        req.nlh.nlmsg_seq = req_seq;
+        req.ifa.ifa_family = AF_UNSPEC;
+
+        if (send(fd, &req, req.nlh.nlmsg_len, 0) < 0) {
+            close(fd);
+            return -1;
+        }
+
+        _Alignas(struct nlmsghdr) char buf[32768];
+        int done = 0;
+        int failed = 0;
+        int dump_intr = 0;
+        while (!done && !failed) {
+            ssize_t n = recv(fd, buf, sizeof(buf), 0);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                failed = 1;
                 break;
             }
-            if (nlh->nlmsg_type == NLMSG_ERROR) {
-                done = 1;
+            if (n == 0) {
+                failed = 1;
                 break;
             }
-            if (nlh->nlmsg_type == RTM_NEWADDR &&
-                nlh->nlmsg_len >= NLMSG_LENGTH(sizeof(struct ifaddrmsg))) {
-                const struct ifaddrmsg *ifa = NLMSG_DATA(nlh);
-                if (ifa->ifa_family == AF_INET || ifa->ifa_family == AF_INET6) {
-                    int attrlen = (int)IFA_PAYLOAD(nlh);
-                    const void *raw_addr = NULL;
-                    const void *fallback_addr = NULL;
-                    int need = (ifa->ifa_family == AF_INET) ? 4 : 16;
 
-                    for (const struct rtattr *rta = IFA_RTA(ifa);
-                         RTA_OK(rta, attrlen);
-                         rta = RTA_NEXT(rta, attrlen)) {
-                        if (rta->rta_type == IFA_LOCAL && (int)RTA_PAYLOAD(rta) >= need) {
-                            raw_addr = RTA_DATA(rta);
-                            break;
-                        }
-                        if (rta->rta_type == IFA_ADDRESS && (int)RTA_PAYLOAD(rta) >= need && !fallback_addr) {
-                            fallback_addr = RTA_DATA(rta);
-                        }
+            int remaining = (int)n;
+            struct nlmsghdr *nlh = (struct nlmsghdr *)buf;
+            while (NLMSG_OK(nlh, (unsigned int)remaining)) {
+                if (nlh->nlmsg_seq != req_seq) {
+                    nlh = NLMSG_NEXT(nlh, remaining);
+                    continue;
+                }
+                if (nlh->nlmsg_flags & NLM_F_DUMP_INTR) {
+                    dump_intr = 1;
+                }
+                if (nlh->nlmsg_type == NLMSG_DONE) {
+                    done = 1;
+                    break;
+                }
+                if (nlh->nlmsg_type == NLMSG_ERROR) {
+                    if (nlh->nlmsg_len >= NLMSG_LENGTH(sizeof(struct nlmsgerr))) {
+                        const struct nlmsgerr *err = NLMSG_DATA(nlh);
+                        if (err->error != 0) failed = 1;
+                    } else {
+                        failed = 1;
                     }
-                    if (!raw_addr) raw_addr = fallback_addr;
+                    done = 1;
+                    break;
+                }
+                if (nlh->nlmsg_type == RTM_NEWADDR &&
+                    nlh->nlmsg_len >= NLMSG_LENGTH(sizeof(struct ifaddrmsg))) {
+                    const struct ifaddrmsg *ifa = NLMSG_DATA(nlh);
+                    if (ifa->ifa_family == AF_INET || ifa->ifa_family == AF_INET6) {
+                        int attrlen = (int)IFA_PAYLOAD(nlh);
+                        const void *raw_addr = NULL;
+                        const void *fallback_addr = NULL;
+                        int need = (ifa->ifa_family == AF_INET) ? 4 : 16;
 
-                    if (raw_addr) {
-                        char ip_str[INET6_ADDRSTRLEN];
-                        if (inet_ntop(ifa->ifa_family, raw_addr, ip_str, sizeof(ip_str))) {
-                            char cidr[64];
-                            snprintf(cidr, sizeof(cidr), "%s/%u", ip_str, (unsigned)ifa->ifa_prefixlen);
-                            if (snap->all_count < MAX_ADDRS) {
-                                snprintf(snap->all[snap->all_count++], 64, "%s", cidr);
+                        for (const struct rtattr *rta = IFA_RTA(ifa);
+                             RTA_OK(rta, attrlen);
+                             rta = RTA_NEXT(rta, attrlen)) {
+                            if (rta->rta_type == IFA_LOCAL && (int)RTA_PAYLOAD(rta) >= need) {
+                                raw_addr = RTA_DATA(rta);
+                                break;
                             }
-
-                            char ifname[IFNAMSIZ];
-                            if (!if_indextoname(ifa->ifa_index, ifname)) {
-                                ifname[0] = '\0';
+                            if (rta->rta_type == IFA_ADDRESS && (int)RTA_PAYLOAD(rta) >= need && !fallback_addr) {
+                                fallback_addr = RTA_DATA(rta);
                             }
+                        }
+                        if (!raw_addr) raw_addr = fallback_addr;
 
-                            if (ifa->ifa_family == AF_INET) {
-                                struct in_addr in;
-                                memcpy(&in, raw_addr, sizeof(in));
-                                if (ifa->ifa_scope == RT_SCOPE_UNIVERSE && ifname[0]) {
-                                    add_unique_iface(snap->global_v4_ifaces, &snap->global_v4_iface_count, ifname);
+                        if (raw_addr) {
+                            char ip_str[INET6_ADDRSTRLEN];
+                            if (inet_ntop(ifa->ifa_family, raw_addr, ip_str, sizeof(ip_str))) {
+                                char cidr[64];
+                                snprintf(cidr, sizeof(cidr), "%s/%u", ip_str, (unsigned)ifa->ifa_prefixlen);
+                                if (vec_push_str64(&snap->all, &snap->all_count, &snap->all_cap, cidr, 0) != 0) {
+                                    failed = 1;
+                                    break;
                                 }
-                                if ((ntohl(in.s_addr) >> 24) != 127) {
-                                    add_unique_str64(snap->v4, &snap->v4_count, cidr);
+
+                                char ifname[IFNAMSIZ];
+                                if (!if_indextoname(ifa->ifa_index, ifname)) {
+                                    ifname[0] = '\0';
                                 }
-                            } else {
-                                struct in6_addr in6;
-                                memcpy(&in6, raw_addr, sizeof(in6));
-                                if (ifa->ifa_scope == RT_SCOPE_UNIVERSE && ifname[0]) {
-                                    add_unique_iface(snap->global_v6_ifaces, &snap->global_v6_iface_count, ifname);
-                                }
-                                if (!IN6_IS_ADDR_LINKLOCAL(&in6) && !IN6_IS_ADDR_LOOPBACK(&in6)) {
-                                    add_unique_str64(snap->v6, &snap->v6_count, cidr);
+
+                                if (ifa->ifa_family == AF_INET) {
+                                    struct in_addr in;
+                                    memcpy(&in, raw_addr, sizeof(in));
+                                    if (ifa->ifa_scope == RT_SCOPE_UNIVERSE && ifname[0]) {
+                                        add_unique_iface(snap->global_v4_ifaces, &snap->global_v4_iface_count, ifname);
+                                    }
+                                    if ((ntohl(in.s_addr) >> 24) != 127) {
+                                        if (vec_push_str64(&snap->v4, &snap->v4_count, &snap->v4_cap, cidr, 1) != 0) {
+                                            failed = 1;
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    struct in6_addr in6;
+                                    memcpy(&in6, raw_addr, sizeof(in6));
+                                    if (ifa->ifa_scope == RT_SCOPE_UNIVERSE && ifname[0]) {
+                                        add_unique_iface(snap->global_v6_ifaces, &snap->global_v6_iface_count, ifname);
+                                    }
+                                    if (!IN6_IS_ADDR_LINKLOCAL(&in6) && !IN6_IS_ADDR_LOOPBACK(&in6)) {
+                                        if (vec_push_str64(&snap->v6, &snap->v6_count, &snap->v6_cap, cidr, 1) != 0) {
+                                            failed = 1;
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                nlh = NLMSG_NEXT(nlh, remaining);
             }
-            nlh = NLMSG_NEXT(nlh, remaining);
         }
+
+        close(fd);
+        if (!failed && done && !dump_intr) return 0;
+        if (failed && !dump_intr) return -1;
     }
 
-    close(fd);
-    return 0;
+    snap_reset(snap);
+    return -1;
 }
 
 static void compute_addr_signature(addr_snapshot_t *snap, char sig_out[33]) {
@@ -1052,23 +1262,27 @@ static int sync_local_ips_restore(const addr_snapshot_t *snap, int *any_synced_o
 }
 
 static int sync_local_ips_legacy(const sync_config_t *cfg, const addr_snapshot_t *snap) {
+    int failed = 0;
+    int any_synced = 0;
     const char *v4_tables[2] = { "mangle", "nat" };
     for (size_t t = 0; t < 2; t++) {
         if (!chain_exists(SYS_IPTABLES, v4_tables[t], "LOCAL_IP_V4")) continue;
+        any_synced = 1;
         char *flush_argv[] = { SYS_IPTABLES, "-w", "100", "-t", (char *)v4_tables[t], "-F", "LOCAL_IP_V4", NULL };
-        run_exec_status(flush_argv);
+        if (run_exec_status(flush_argv) != 0) failed = 1;
         for (size_t i = 0; i < snap->v4_count; i++) {
             char *add_argv[] = {
                 SYS_IPTABLES, "-w", "100", "-t", (char *)v4_tables[t],
                 "-A", "LOCAL_IP_V4", "-d", (char *)snap->v4[i], "-j", "ACCEPT", NULL
             };
-            run_exec_status(add_argv);
+            if (run_exec_status(add_argv) != 0) failed = 1;
         }
     }
 
     if (chain_exists(SYS_IP6TABLES, "mangle", "LOCAL_IP_V6")) {
+        any_synced = 1;
         char *flush_argv[] = { SYS_IP6TABLES, "-w", "100", "-t", "mangle", "-F", "LOCAL_IP_V6", NULL };
-        run_exec_status(flush_argv);
+        if (run_exec_status(flush_argv) != 0) failed = 1;
         for (size_t i = 0; i < snap->v6_count; i++) {
             char *add1[] = {
                 SYS_IP6TABLES, "-w", "100", "-t", "mangle",
@@ -1080,13 +1294,16 @@ static int sync_local_ips_legacy(const sync_config_t *cfg, const addr_snapshot_t
                 "-A", "LOCAL_IP_V6", "-d", (char *)snap->v6[i],
                 "!", "-p", "udp", "-j", "ACCEPT", NULL
             };
-            run_exec_status(add1);
-            run_exec_status(add2);
+            if (run_exec_status(add1) != 0) failed = 1;
+            if (run_exec_status(add2) != 0) failed = 1;
         }
     }
 
-    net_sync_log(cfg, "Info", "Dynamic address sync succeeded, IPv4 count %zu, IPv6 count %zu.",
-                 snap->v4_count, snap->v6_count);
+    if (failed) return -1;
+    if (any_synced) {
+        net_sync_log(cfg, "Info", "Dynamic address sync succeeded, IPv4 count %zu, IPv6 count %zu.",
+                     snap->v4_count, snap->v6_count);
+    }
     return 0;
 }
 
@@ -1123,20 +1340,83 @@ static int sync_local_ips(const sync_config_t *cfg, const addr_snapshot_t *snap)
 
 /* ---------- native HTTP DELETE /connections to Clash controller ---------- */
 
-static void strip_yaml_token(const char *src, char *out, size_t out_size) {
+static void parse_yaml_scalar_value(const char *src, char *out, size_t out_size) {
+    if (!out || out_size == 0) return;
+    out[0] = '\0';
+    while (*src == ' ' || *src == '\t') src++;
+
     size_t n = 0;
-    while (*src && *src != '#' && *src != '\r' && *src != '\n') {
-        if (*src != ' ' && *src != '\t' && *src != '"' && *src != '\'') {
+    if (*src == '"' || *src == '\'') {
+        char quote = *src++;
+        while (*src && *src != '\r' && *src != '\n') {
+            if (quote == '"' && *src == '\\' && src[1] != '\0' && src[1] != '\r' && src[1] != '\n') {
+                src++;
+                if (n < out_size - 1) out[n++] = *src;
+                src++;
+                continue;
+            }
+            if (quote == '\'' && *src == '\'' && src[1] == '\'') {
+                if (n < out_size - 1) out[n++] = '\'';
+                src += 2;
+                continue;
+            }
+            if (*src == quote) break;
             if (n < out_size - 1) out[n++] = *src;
+            src++;
         }
+        out[n] = '\0';
+        return;
+    }
+
+    while (*src && *src != '\r' && *src != '\n' && *src != '#') {
+        if (n < out_size - 1) out[n++] = *src;
         src++;
     }
+    while (n > 0 && (out[n - 1] == ' ' || out[n - 1] == '\t')) n--;
     out[n] = '\0';
 }
 
+static int parse_controller_endpoint(const char *val, int *port_out, int *ipv6_mode_out) {
+    /* ipv6_mode_out: 0 = IPv4 127.0.0.1, 1 = IPv6 ::1 only, 2 = IPv6 wildcard [::] (try ::1 then 127.0.0.1) */
+    if (!val || !val[0]) return -1;
+    int ipv6_mode = 0;
+    const char *port_str = NULL;
+
+    if (val[0] == '[') {
+        const char *rb = strchr(val + 1, ']');
+        if (!rb || rb[1] != ':') return -1;
+        size_t hlen = (size_t)(rb - (val + 1));
+        if (hlen == 2 && memcmp(val + 1, "::", 2) == 0) {
+            ipv6_mode = 2;
+        } else if (hlen == 3 && memcmp(val + 1, "::1", 3) == 0) {
+            ipv6_mode = 1;
+        } else {
+            ipv6_mode = 2;
+        }
+        port_str = rb + 2;
+    } else {
+        const char *colon = strrchr(val, ':');
+        port_str = colon ? colon + 1 : val;
+    }
+
+    if (!port_str || !port_str[0]) return -1;
+    for (const char *p = port_str; *p; p++) {
+        if (*p < '0' || *p > '9') return -1;
+    }
+    char *end = NULL;
+    long port = strtol(port_str, &end, 10);
+    if (!end || *end != '\0' || port < 1 || port > 65535) return -1;
+
+    *port_out = (int)port;
+    *ipv6_mode_out = ipv6_mode;
+    return 0;
+}
+
 static int parse_clash_controller(const sync_config_t *cfg, int *port_out,
+                                  int *ipv6_mode_out,
                                   char *secret_out, size_t secret_size) {
     *port_out = 0;
+    *ipv6_mode_out = 0;
     secret_out[0] = '\0';
 
     char yaml_path[PATH_MAX];
@@ -1150,114 +1430,150 @@ static int parse_clash_controller(const sync_config_t *cfg, int *port_out,
 
     char *line = NULL;
     size_t cap = 0;
-    int got_port = 0;
+    int got_top_port = 0;
+    int got_any_port = 0;
+    int fallback_port = 0;
+    int fallback_ipv6_mode = 0;
     int got_top_secret = 0;
     int got_any_secret = 0;
-    char fallback_secret[256] = {0};
+    char fallback_secret[512] = {0};
+
     while (getline(&line, &cap, f) > 0) {
         int indented = (line[0] == ' ' || line[0] == '\t');
         const char *p = line;
         while (*p == ' ' || *p == '\t') p++;
         if (*p == '#' || *p == '\0' || *p == '\r' || *p == '\n') continue;
 
-        if (!got_port && strncmp(p, "external-controller:", 20) == 0) {
-            char val[128];
-            strip_yaml_token(p + 20, val, sizeof(val));
-            const char *colon = strrchr(val, ':');
-            const char *port_str = colon ? colon + 1 : val;
-            int port = atoi(port_str);
-            if (port > 0 && port <= 65535) {
-                *port_out = port;
-                got_port = 1;
+        if (!got_top_port && strncmp(p, "external-controller:", 20) == 0) {
+            char val[160];
+            parse_yaml_scalar_value(p + 20, val, sizeof(val));
+            int port = 0, v6m = 0;
+            if (parse_controller_endpoint(val, &port, &v6m) == 0) {
+                if (!indented) {
+                    *port_out = port;
+                    *ipv6_mode_out = v6m;
+                    got_top_port = 1;
+                } else if (!got_any_port) {
+                    fallback_port = port;
+                    fallback_ipv6_mode = v6m;
+                    got_any_port = 1;
+                }
             }
         } else if (!got_top_secret && strncmp(p, "secret:", 7) == 0) {
             if (!indented) {
-                strip_yaml_token(p + 7, secret_out, secret_size);
+                parse_yaml_scalar_value(p + 7, secret_out, secret_size);
                 got_top_secret = 1;
             } else if (!got_any_secret) {
-                strip_yaml_token(p + 7, fallback_secret, sizeof(fallback_secret));
+                parse_yaml_scalar_value(p + 7, fallback_secret, sizeof(fallback_secret));
                 got_any_secret = 1;
             }
         }
-        if (got_port && got_top_secret) break;
+        if (got_top_port && got_top_secret) break;
     }
 
-    if (!got_top_secret && got_any_secret) {
-        snprintf(secret_out, secret_size, "%s", fallback_secret);
+    if (!got_top_port && got_any_port) {
+        *port_out = fallback_port;
+        *ipv6_mode_out = fallback_ipv6_mode;
+        if (!got_top_secret && got_any_secret) {
+            snprintf(secret_out, secret_size, "%s", fallback_secret);
+        }
     }
 
     free(line);
     fclose(f);
-    return got_port ? 0 : -1;
+    return (*port_out > 0) ? 0 : -1;
 }
 
-static void http_delete_connections(int port, const char *secret) {
-    if (port <= 0 || port > 65535) return;
+static int poll_until(int fd, short events, long long deadline_ms) {
+    for (;;) {
+        long long rem = deadline_ms - mono_now_ms();
+        if (rem <= 0) return 0;
+        if (rem > INT_MAX) rem = INT_MAX;
+        struct pollfd pfd = { .fd = fd, .events = events, .revents = 0 };
+        int rc = poll(&pfd, 1, (int)rem);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        return rc;
+    }
+}
 
-    int sock = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (sock < 0) return;
+static int http_delete_connections_once(int port, int use_ipv6, const char *secret) {
+    if (port <= 0 || port > 65535) return -1;
 
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)port);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int family = use_ipv6 ? AF_INET6 : AF_INET;
+    int sock = socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (sock < 0) return -1;
 
-    int rc = connect(sock, (struct sockaddr *)&addr, sizeof(addr));
+    int rc;
+    if (use_ipv6) {
+        struct sockaddr_in6 addr6;
+        memset(&addr6, 0, sizeof(addr6));
+        addr6.sin6_family = AF_INET6;
+        addr6.sin6_port = htons((uint16_t)port);
+        addr6.sin6_addr = in6addr_loopback;
+        rc = connect(sock, (struct sockaddr *)&addr6, sizeof(addr6));
+    } else {
+        struct sockaddr_in addr4;
+        memset(&addr4, 0, sizeof(addr4));
+        addr4.sin_family = AF_INET;
+        addr4.sin_port = htons((uint16_t)port);
+        addr4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        rc = connect(sock, (struct sockaddr *)&addr4, sizeof(addr4));
+    }
+
     if (rc < 0) {
         if (errno != EINPROGRESS) {
             close(sock);
-            return;
+            return -1;
         }
-        struct pollfd pfd = { .fd = sock, .events = POLLOUT, .revents = 0 };
-        int prc = poll(&pfd, 1, 2000);
-        if (prc <= 0) {
+        if (poll_until(sock, POLLOUT, mono_now_ms() + 2000) <= 0) {
             close(sock);
-            return;
+            return -1;
         }
         int so_err = 0;
         socklen_t slen = sizeof(so_err);
         if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0 || so_err != 0) {
             close(sock);
-            return;
+            return -1;
         }
     }
 
-    char req[512];
+    const char *host_hdr = use_ipv6 ? "[::1]" : "127.0.0.1";
+    char req[1024];
     int req_len;
     if (secret && secret[0]) {
         req_len = snprintf(req, sizeof(req),
                            "DELETE /connections HTTP/1.1\r\n"
-                           "Host: 127.0.0.1:%d\r\n"
+                           "Host: %s:%d\r\n"
                            "Authorization: Bearer %s\r\n"
                            "Connection: close\r\n\r\n",
-                           port, secret);
+                           host_hdr, port, secret);
     } else {
         req_len = snprintf(req, sizeof(req),
                            "DELETE /connections HTTP/1.1\r\n"
-                           "Host: 127.0.0.1:%d\r\n"
+                           "Host: %s:%d\r\n"
                            "Connection: close\r\n\r\n",
-                           port);
+                           host_hdr, port);
     }
     if (req_len <= 0 || (size_t)req_len >= sizeof(req)) {
         close(sock);
-        return;
+        return -1;
     }
 
+    long long send_deadline = mono_now_ms() + 2000;
     size_t sent = 0;
     while (sent < (size_t)req_len) {
-        struct pollfd pfd = { .fd = sock, .events = POLLOUT, .revents = 0 };
-        int prc = poll(&pfd, 1, 2000);
-        if (prc <= 0) {
+        if (poll_until(sock, POLLOUT, send_deadline) <= 0) {
             close(sock);
-            return;
+            return -1;
         }
         ssize_t n = send(sock, req + sent, (size_t)req_len - sent, MSG_NOSIGNAL);
         if (n < 0) {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             close(sock);
-            return;
+            return -1;
         }
         if (n == 0) break;
         sent += (size_t)n;
@@ -1265,14 +1581,32 @@ static void http_delete_connections(int port, const char *secret) {
 
     /* Briefly drain response header/body so Clash completes the DELETE cleanly. */
     char resp[512];
-    for (int i = 0; i < 4; i++) {
-        struct pollfd pfd = { .fd = sock, .events = POLLIN, .revents = 0 };
-        int prc = poll(&pfd, 1, 500);
-        if (prc <= 0) break;
+    long long recv_deadline = mono_now_ms() + 1500;
+    size_t drained = 0;
+    while (drained < 4096) {
+        if (poll_until(sock, POLLIN, recv_deadline) <= 0) break;
         ssize_t n = recv(sock, resp, sizeof(resp), 0);
-        if (n <= 0) break;
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            break;
+        }
+        if (n == 0) break;
+        drained += (size_t)n;
     }
     close(sock);
+    return 0;
+}
+
+static void http_delete_connections(int port, int ipv6_mode, const char *secret) {
+    if (ipv6_mode == 1) {
+        http_delete_connections_once(port, 1, secret);
+    } else if (ipv6_mode == 2) {
+        if (http_delete_connections_once(port, 1, secret) != 0) {
+            http_delete_connections_once(port, 0, secret);
+        }
+    } else {
+        http_delete_connections_once(port, 0, secret);
+    }
 }
 
 static void clear_links(const sync_config_t *cfg) {
@@ -1287,17 +1621,17 @@ static void clear_links(const sync_config_t *cfg) {
     char last_buf[32];
     if (read_small_file(lock_path, last_buf, sizeof(last_buf)) > 0) {
         long long last = strtoll(last_buf, NULL, 10);
-        if ((long long)now - last < 15) return;
+        if (last <= (long long)now && (long long)now - last < 15) return;
     }
 
     char now_buf[32];
     snprintf(now_buf, sizeof(now_buf), "%lld\n", (long long)now);
-    write_small_file(lock_path, now_buf);
+    write_small_file_atomic(lock_path, now_buf);
 
-    int port = 0;
-    char secret[256];
-    if (parse_clash_controller(cfg, &port, secret, sizeof(secret)) == 0) {
-        http_delete_connections(port, secret);
+    int port = 0, ipv6_mode = 0;
+    char secret[512];
+    if (parse_clash_controller(cfg, &port, &ipv6_mode, secret, sizeof(secret)) == 0) {
+        http_delete_connections(port, ipv6_mode, secret);
     }
 }
 
@@ -1312,12 +1646,9 @@ static int run_rules_add(const sync_config_t *cfg, addr_snapshot_t *snap, int fo
         char last_buf[32];
         if (read_small_file(lock_path, last_buf, sizeof(last_buf)) > 0) {
             long long last = strtoll(last_buf, NULL, 10);
-            if ((long long)now - last < 2) return 0;
+            if (last <= (long long)now && (long long)now - last < 2) return 0;
         }
     }
-    char now_buf[32];
-    snprintf(now_buf, sizeof(now_buf), "%lld\n", (long long)now);
-    write_small_file(lock_path, now_buf);
 
     if (collect_netlink_addrs(snap) != 0) {
         return -1;
@@ -1326,10 +1657,14 @@ static int run_rules_add(const sync_config_t *cfg, addr_snapshot_t *snap, int fo
     char sig[33];
     compute_addr_signature(snap, sig);
 
+    char now_buf[32];
+    snprintf(now_buf, sizeof(now_buf), "%lld\n", (long long)now);
+
     char sig_path[PATH_MAX];
     snprintf(sig_path, sizeof(sig_path), "%s/net.addr.sig", cfg->state_dir);
     char old_sig[64];
     if (read_small_file(sig_path, old_sig, sizeof(old_sig)) > 0 && strcmp(sig, old_sig) == 0) {
+        write_small_file_atomic(lock_path, now_buf);
         clear_links(cfg);
         return 0;
     }
@@ -1338,6 +1673,7 @@ static int run_rules_add(const sync_config_t *cfg, addr_snapshot_t *snap, int fo
         char sig_line[40];
         snprintf(sig_line, sizeof(sig_line), "%s\n", sig);
         write_small_file_atomic(sig_path, sig_line);
+        write_small_file_atomic(lock_path, now_buf);
     }
     clear_links(cfg);
     return 0;
@@ -1389,61 +1725,91 @@ static int ipv6_iface_is_excluded(const sync_config_t *cfg,
     return 0;
 }
 
+typedef struct {
+    char (*ims_ifaces)[IFNAMSIZ];
+    size_t *ims_count;
+    int in_agent;
+    int has_ims;
+    char cur_iface[IFNAMSIZ];
+} ims_parse_ctx_t;
+
+static int caps_has_token(const char *caps_start, const char *end, const char *token) {
+    size_t tlen = strlen(token);
+    const char *p = caps_start;
+    while (p < end && *p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && *p != ']' && *p != '}') {
+        const char *tok_start = p;
+        while (p < end && *p && *p != '&' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && *p != ']' && *p != '}') {
+            p++;
+        }
+        if ((size_t)(p - tok_start) == tlen && memcmp(tok_start, token, tlen) == 0) {
+            return 1;
+        }
+        if (p < end && *p == '&') p++;
+    }
+    return 0;
+}
+
+static void ims_commit_agent(ims_parse_ctx_t *ctx) {
+    if (ctx->in_agent && ctx->has_ims && ctx->cur_iface[0]) {
+        add_unique_iface(ctx->ims_ifaces, ctx->ims_count, ctx->cur_iface);
+    }
+    ctx->in_agent = 0;
+    ctx->has_ims = 0;
+    ctx->cur_iface[0] = '\0';
+}
+
+static void ims_parse_line_cb(const char *line, void *opaque) {
+    ims_parse_ctx_t *ctx = (ims_parse_ctx_t *)opaque;
+
+    if (strstr(line, "NetworkAgentInfo{")) {
+        ims_commit_agent(ctx);
+        ctx->in_agent = 1;
+    } else if (ctx->in_agent &&
+               (strstr(line, "Requests:") || strstr(line, "NetworkRequest"))) {
+        ims_commit_agent(ctx);
+        return;
+    }
+
+    if (!ctx->in_agent) return;
+
+    const char *ifp = strstr(line, "InterfaceName: ");
+    if (ifp) {
+        ifp += 15;
+        size_t n = 0;
+        while (ifp[n] && ifp[n] != ' ' && ifp[n] != '\t' && ifp[n] != '}' &&
+               ifp[n] != ',' && ifp[n] != '\r' && ifp[n] != '\n' &&
+               n < sizeof(ctx->cur_iface) - 1) {
+            ctx->cur_iface[n] = ifp[n];
+            n++;
+        }
+        ctx->cur_iface[n] = '\0';
+    }
+
+    const char *nc = strstr(line, "nc{[");
+    if (nc) {
+        const char *nc_end = strstr(nc, "]}");
+        if (!nc_end) nc_end = nc + strlen(nc);
+        const char *caps = strstr(nc, "Capabilities: ");
+        if (caps && caps < nc_end) {
+            if (caps_has_token(caps + 14, nc_end, "IMS")) {
+                ctx->has_ims = 1;
+            }
+        }
+    }
+}
+
 static void load_ims_ifaces(const addr_snapshot_t *snap,
                             char ims_ifaces[MAX_IFACES][IFNAMSIZ], size_t *ims_count) {
     *ims_count = 0;
 
-    char *dump = malloc(262144);
-    if (dump) {
-        size_t dump_len = 0;
-        char *argv[] = { SYS_DUMPSYS, "connectivity", NULL };
-        if (run_exec(argv, NULL, 0, dump, 262144, &dump_len) == 0 && dump_len > 0) {
-            int in_agent = 0;
-            int has_ims = 0;
-            char cur_iface[IFNAMSIZ];
-            cur_iface[0] = '\0';
+    ims_parse_ctx_t pctx;
+    memset(&pctx, 0, sizeof(pctx));
+    pctx.ims_ifaces = ims_ifaces;
+    pctx.ims_count = ims_count;
 
-            char *saveptr = NULL;
-            for (char *line = strtok_r(dump, "\n", &saveptr);
-                 line;
-                 line = strtok_r(NULL, "\n", &saveptr)) {
-                if (strstr(line, "NetworkAgentInfo{")) {
-                    if (in_agent && has_ims && cur_iface[0]) {
-                        add_unique_iface(ims_ifaces, ims_count, cur_iface);
-                    }
-                    in_agent = 1;
-                    has_ims = 0;
-                    cur_iface[0] = '\0';
-                }
-                if (in_agent) {
-                    const char *ifp = strstr(line, "InterfaceName: ");
-                    if (ifp) {
-                        ifp += 15;
-                        size_t n = 0;
-                        while (ifp[n] && ifp[n] != ' ' && ifp[n] != '}' &&
-                               ifp[n] != ',' && n < sizeof(cur_iface) - 1) {
-                            cur_iface[n] = ifp[n];
-                            n++;
-                        }
-                        cur_iface[n] = '\0';
-                    }
-                    const char *nc = strstr(line, "nc{[");
-                    if (nc) {
-                        const char *caps = strstr(nc, "Capabilities: ");
-                        const char *rb = strchr(nc, ']');
-                        if (caps && (!rb || caps < rb)) {
-                            const char *ims = strstr(caps, "IMS");
-                            if (ims && (!rb || ims < rb)) has_ims = 1;
-                        }
-                    }
-                }
-            }
-            if (in_agent && has_ims && cur_iface[0]) {
-                add_unique_iface(ims_ifaces, ims_count, cur_iface);
-            }
-        }
-        free(dump);
-    }
+    char *argv[] = { SYS_DUMPSYS, "connectivity", NULL };
+    run_exec_stream_lines(argv, ims_parse_line_cb, &pctx);
+    ims_commit_agent(&pctx);
 
     DIR *dir = opendir("/proc/sys/net/ipv6/conf");
     if (dir) {
@@ -1477,6 +1843,9 @@ static void load_ims_ifaces(const addr_snapshot_t *snap,
 }
 
 static int ipv6_restore_iface(const char *name) {
+    if (!name || !name[0] || strchr(name, '/') || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        return 0;
+    }
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "/proc/sys/net/ipv6/conf/%s", name);
     struct stat st;
@@ -1658,22 +2027,32 @@ static int check_ipt_hook(const char *bin, const char *table, const char *chain,
     return run_exec_status(argv) == 0;
 }
 
+typedef struct {
+    const char *needle;
+    int found;
+} stream_substr_ctx_t;
+
+static void stream_substr_cb(const char *line, void *opaque) {
+    stream_substr_ctx_t *ctx = (stream_substr_ctx_t *)opaque;
+    if (!ctx->found && strstr(line, ctx->needle)) {
+        ctx->found = 1;
+    }
+}
+
 static int check_mark_rule_native(int ipv6) {
-    char out[16384];
-    size_t len = 0;
+    stream_substr_ctx_t ctx = { .needle = MARK_MATCH, .found = 0 };
     char *argv4[] = { SYS_IP, "rule", "show", NULL };
     char *argv6[] = { SYS_IP, "-6", "rule", "show", NULL };
-    if (run_exec(ipv6 ? argv6 : argv4, NULL, 0, out, sizeof(out), &len) != 0) return 0;
-    return strstr(out, MARK_MATCH) != NULL;
+    if (run_exec_stream_lines(ipv6 ? argv6 : argv4, stream_substr_cb, &ctx) != 0) return 0;
+    return ctx.found;
 }
 
 static int check_mark_route_native(int ipv6) {
-    char out[8192];
-    size_t len = 0;
+    stream_substr_ctx_t ctx = { .needle = ROUTE_MATCH, .found = 0 };
     char *argv4[] = { SYS_IP, "route", "show", "table", TABLE_ID, NULL };
     char *argv6[] = { SYS_IP, "-6", "route", "show", "table", TABLE_ID, NULL };
-    if (run_exec(ipv6 ? argv6 : argv4, NULL, 0, out, sizeof(out), &len) != 0) return 0;
-    return strstr(out, ROUTE_MATCH) != NULL;
+    if (run_exec_stream_lines(ipv6 ? argv6 : argv4, stream_substr_cb, &ctx) != 0) return 0;
+    return ctx.found;
 }
 
 static int check_gate_lists_ready(const sync_config_t *cfg) {
@@ -1743,16 +2122,20 @@ static int check_gate_state(const sync_config_t *cfg, const char *expected) {
     return count > 0;
 }
 
-static int line_starts_with_pref(const char *dump, const char *pref_colon) {
-    size_t plen = strlen(pref_colon);
-    const char *p = dump;
-    while (*p) {
-        if (strncmp(p, pref_colon, plen) == 0) return 1;
-        const char *nl = strchr(p, '\n');
-        if (!nl) break;
-        p = nl + 1;
+typedef struct {
+    const char *const *prefs;
+    size_t count;
+    unsigned int mask;
+} pref_match_ctx_t;
+
+static void stream_pref_cb(const char *line, void *opaque) {
+    pref_match_ctx_t *ctx = (pref_match_ctx_t *)opaque;
+    for (size_t i = 0; i < ctx->count; i++) {
+        if ((ctx->mask & (1u << i)) == 0 &&
+            strncmp(line, ctx->prefs[i], strlen(ctx->prefs[i])) == 0) {
+            ctx->mask |= (1u << i);
+        }
     }
-    return 0;
 }
 
 static int check_rules_native(const sync_config_t *cfg, const char *method) {
@@ -1766,16 +2149,20 @@ static int check_rules_native(const sync_config_t *cfg, const char *method) {
         if (if_nametoindex(cfg->tun_device) == 0) {
             sb_appendf(&missing, " tun:%s", cfg->tun_device);
         }
-        char rule_dump[16384] = {0};
         char *ip_argv[] = { SYS_IP, "rule", "show", NULL };
-        run_exec(ip_argv, NULL, 0, rule_dump, sizeof(rule_dump), NULL);
 
         if (cfg->enable_ap_proxy) {
             static const char *const prefs[] = {
                 "5000:", "5010:", "5020:", "5030:", "5040:", "5050:", "6000:", "7000:", "8000:"
             };
-            for (size_t i = 0; i < sizeof(prefs) / sizeof(prefs[0]); i++) {
-                if (!line_starts_with_pref(rule_dump, prefs[i])) {
+            pref_match_ctx_t pctx = {
+                .prefs = prefs,
+                .count = sizeof(prefs) / sizeof(prefs[0]),
+                .mask = 0
+            };
+            run_exec_stream_lines(ip_argv, stream_pref_cb, &pctx);
+            for (size_t i = 0; i < pctx.count; i++) {
+                if ((pctx.mask & (1u << i)) == 0) {
                     sb_appendf(&missing, " tun-ip-%.*s", (int)(strlen(prefs[i]) - 1), prefs[i]);
                 }
             }
@@ -1788,7 +2175,10 @@ static int check_rules_native(const sync_config_t *cfg, const char *method) {
             if (run_exec_status(r3) != 0) sb_appendf(&missing, " ip6-tun-forward-out");
             if (run_exec_status(r4) != 0) sb_appendf(&missing, " ip6-tun-forward-in");
         } else {
-            if (!line_starts_with_pref(rule_dump, "8990:")) {
+            static const char *const pref8990[] = { "8990:" };
+            pref_match_ctx_t pctx = { .prefs = pref8990, .count = 1, .mask = 0 };
+            run_exec_stream_lines(ip_argv, stream_pref_cb, &pctx);
+            if ((pctx.mask & 1u) == 0) {
                 sb_appendf(&missing, " tun-ip-8990");
             }
         }
@@ -2012,6 +2402,55 @@ static int check_fast_native(const sync_config_t *cfg) {
     return check_rules_native(cfg, method);
 }
 
+static int iptables_build_active(const sync_config_t *cfg) {
+    char pid_file[PATH_MAX];
+    snprintf(pid_file, sizeof(pid_file), "%s/iptables.lock.d/pid", cfg->state_dir);
+    char owner_buf[32];
+    if (read_small_file(pid_file, owner_buf, sizeof(owner_buf)) <= 0) return 0;
+    pid_t owner = (pid_t)atoi(owner_buf);
+    return proc_is_alive_and_matches(owner, "box.iptables", "box_monitor");
+}
+
+static int repair_lock_active(const sync_config_t *cfg) {
+    char pid_file[PATH_MAX];
+    snprintf(pid_file, sizeof(pid_file), "%s/repair.lock.d/pid", cfg->state_dir);
+    char owner_buf[32];
+    if (read_small_file(pid_file, owner_buf, sizeof(owner_buf)) <= 0) return 0;
+    pid_t owner = (pid_t)atoi(owner_buf);
+    return proc_is_alive_and_matches(owner, "box.iptables", NULL);
+}
+
+static int can_repair_native(const sync_config_t *cfg, const char *phase) {
+    if (strcmp(phase, "stopped") == 0) return 0;
+    if (iptables_build_active(cfg)) return 0;
+    if (repair_lock_active(cfg)) return 0;
+
+    int stale_phase = (strcmp(phase, "building") == 0 || strcmp(phase, "stopping") == 0);
+    if (!stale_phase) {
+        char path[PATH_MAX], buf[32];
+        time_t now = time(NULL);
+
+        snprintf(path, sizeof(path), "%s/iptables.repair_ts", cfg->state_dir);
+        if (read_small_file(path, buf, sizeof(buf)) > 0) {
+            long long last = strtoll(buf, NULL, 10);
+            if (last > 0 && last <= (long long)now && (long long)now - last < 60) {
+                net_sync_audit(cfg, "repair-cooldown pid=%d", (int)getpid());
+                return 0;
+            }
+        }
+
+        snprintf(path, sizeof(path), "%s/iptables.repair_cnt", cfg->state_dir);
+        if (read_small_file(path, buf, sizeof(buf)) > 0) {
+            long cnt = strtol(buf, NULL, 10);
+            if (cnt >= REPAIR_LIMIT) {
+                net_sync_audit(cfg, "repair-limit pid=%d count=%ld", (int)getpid(), cnt);
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
 static void spawn_repair_bg(const sync_config_t *cfg) {
     pid_t pid = fork();
     if (pid < 0) return;
@@ -2025,25 +2464,27 @@ static void spawn_repair_bg(const sync_config_t *cfg) {
         signal(SIGHUP, SIG_DFL);
         signal(SIGPIPE, SIG_DFL);
 
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            if (devnull > STDERR_FILENO) close(devnull);
-        }
+        int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
+        move_fd_above_stdio(&devnull);
 
         char log_path[PATH_MAX];
         snprintf(log_path, sizeof(log_path), "%s/run.log", cfg->run_path);
-        int out_fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
-        if (out_fd >= 0) {
-            dup2(out_fd, STDOUT_FILENO);
-            if (out_fd > STDERR_FILENO) close(out_fd);
-        }
+        int out_fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        move_fd_above_stdio(&out_fd);
+
         snprintf(log_path, sizeof(log_path), "%s/run_error.log", cfg->run_path);
-        int err_fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
-        if (err_fd >= 0) {
-            dup2(err_fd, STDERR_FILENO);
-            if (err_fd > STDERR_FILENO) close(err_fd);
-        }
+        int err_fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        move_fd_above_stdio(&err_fd);
+
+        if (devnull >= 0) dup2(devnull, STDIN_FILENO);
+        if (out_fd >= 0) dup2(out_fd, STDOUT_FILENO);
+        else if (devnull >= 0) dup2(devnull, STDOUT_FILENO);
+        if (err_fd >= 0) dup2(err_fd, STDERR_FILENO);
+        else if (devnull >= 0) dup2(devnull, STDERR_FILENO);
+
+        if (devnull > STDERR_FILENO) close(devnull);
+        if (out_fd > STDERR_FILENO) close(out_fd);
+        if (err_fd > STDERR_FILENO) close(err_fd);
 
         char script[PATH_MAX];
         snprintf(script, sizeof(script), "%s/box.iptables", cfg->scripts_dir);
@@ -2079,6 +2520,15 @@ static void schedule_boot_stable_sync(const sync_config_t *cfg) {
         signal(SIGHUP, SIG_DFL);
         signal(SIGPIPE, SIG_IGN);
 
+        int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
+        move_fd_above_stdio(&devnull);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+
         char flock_path[PATH_MAX];
         snprintf(flock_path, sizeof(flock_path), "%s/boot_stable.flock", cfg->state_dir);
         int lfd = open(flock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
@@ -2091,26 +2541,21 @@ static void schedule_boot_stable_sync(const sync_config_t *cfg) {
         struct timespec req = { .tv_sec = 60, .tv_nsec = 0 };
         while (nanosleep(&req, &req) < 0 && errno == EINTR) {}
 
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            if (devnull > STDERR_FILENO) close(devnull);
-        }
-
         if (access(flag_path, F_OK) != 0) {
             char sync_flock_path[PATH_MAX];
             snprintf(sync_flock_path, sizeof(sync_flock_path), "%s/net_sync.flock", cfg->state_dir);
             int sfd = open(sync_flock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-            if (sfd >= 0) flock(sfd, LOCK_EX);
+            if (sfd >= 0) {
+                while (flock(sfd, LOCK_EX) < 0 && errno == EINTR) {}
+            }
 
             sync_config_t fresh_cfg;
             load_sync_config(&fresh_cfg, cfg->scripts_dir);
             addr_snapshot_t snap;
-            memset(&snap, 0, sizeof(snap));
+            snap_init(&snap);
             run_rules_add(&fresh_cfg, &snap, 0);
-            write_small_file(flag_path, "");
+            snap_free(&snap);
+            write_small_file_atomic(flag_path, "");
 
             if (sfd >= 0) close(sfd);
         }
@@ -2123,6 +2568,31 @@ static void schedule_boot_stable_sync(const sync_config_t *cfg) {
     while (waitpid(pid, &status, 0) < 0) {
         if (errno != EINTR) break;
     }
+}
+
+static int bypass_present_native(void) {
+    static const char *const bins[2] = { SYS_IPTABLES, SYS_IP6TABLES };
+    static const char *const tables[2] = { "mangle", "nat" };
+    static const char *const chains[4] = {
+        "BOX_LOCAL", "BOX_EXTERNAL", "CLASH_DNS_LOCAL", "CLASH_DNS_EXTERNAL"
+    };
+
+    int found = 0;
+    for (size_t b = 0; b < 2; b++) {
+        for (size_t c = 0; c < 4; c++) {
+            for (size_t t = 0; t < 2; t++) {
+                if (!chain_exists(bins[b], tables[t], chains[c])) continue;
+                found = 1;
+                char *acc_argv[] = {
+                    (char *)bins[b], "-w", "5", "-t", (char *)tables[t],
+                    "-C", "NET_BYPASS", "-j", "ACCEPT", NULL
+                };
+                if (run_exec_status(acc_argv) != 0) return 0;
+                if (!check_ipt_hook(bins[b], tables[t], chains[c], "NET_BYPASS")) return 0;
+            }
+        }
+    }
+    return found;
 }
 
 /* ---------- public API ---------- */
@@ -2143,18 +2613,21 @@ int box_net_sync_run(const char *scripts_dir, int force_rules_add) {
     snprintf(sync_lock_path, sizeof(sync_lock_path), "%s/net_sync.flock", cfg.state_dir);
     int sync_fd = open(sync_lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (sync_fd >= 0) {
-        flock(sync_fd, LOCK_EX);
+        while (flock(sync_fd, LOCK_EX) < 0 && errno == EINTR) {}
     }
 
     addr_snapshot_t snap;
-    memset(&snap, 0, sizeof(snap));
+    snap_init(&snap);
     run_rules_add(&cfg, &snap, force_rules_add);
 
     if (proc_exists_by_name(cfg.bin_name)) {
-        if (snap.all_count == 0 && strcmp(cfg.ipv6, "disable") == 0) {
-            collect_netlink_addrs(&snap);
+        int snap_ready = (snap.all_count > 0);
+        if (!snap_ready && strcmp(cfg.ipv6, "disable") == 0) {
+            snap_ready = (collect_netlink_addrs(&snap) == 0);
         }
-        ipv6_refresh_native(&cfg, &snap);
+        if (strcmp(cfg.ipv6, "disable") != 0 || snap_ready) {
+            ipv6_refresh_native(&cfg, &snap);
+        }
 
         char disable_path[PATH_MAX], manual_path[PATH_MAX], disabled_path[PATH_MAX];
         snprintf(disable_path, sizeof(disable_path), "%s/disable", NET_SYNC_MODULE_DIR);
@@ -2169,13 +2642,18 @@ int box_net_sync_run(const char *scripts_dir, int force_rules_add) {
             read_small_file(phase_path, phase, sizeof(phase));
 
             if (strcmp(phase, "ready") != 0) {
-                spawn_repair_bg(&cfg);
-            } else if (!check_fast_native(&cfg)) {
-                spawn_repair_bg(&cfg);
+                if (can_repair_native(&cfg, phase)) {
+                    spawn_repair_bg(&cfg);
+                }
+            } else if (!iptables_build_active(&cfg) && !check_fast_native(&cfg)) {
+                if (can_repair_native(&cfg, phase)) {
+                    spawn_repair_bg(&cfg);
+                }
             }
         }
     }
 
+    snap_free(&snap);
     if (sync_fd >= 0) {
         close(sync_fd);
     }
@@ -2193,19 +2671,20 @@ int box_net_control_needed(const char *scripts_dir) {
     snprintf(marker, sizeof(marker), "%s/wifi_bypassed", cfg.state_dir);
     if (access(marker, F_OK) == 0) return 1;
 
-    /* Check if residual NET_BYPASS chains exist without invoking /system/bin/sh. */
+    /* Fast check: only run full bypass_present_native() if any NET_BYPASS chain exists. */
     if (chain_exists(SYS_IPTABLES, "mangle", "NET_BYPASS") ||
         chain_exists(SYS_IPTABLES, "nat", "NET_BYPASS") ||
-        chain_exists(SYS_IP6TABLES, "mangle", "NET_BYPASS")) {
-        return 1;
+        chain_exists(SYS_IP6TABLES, "mangle", "NET_BYPASS") ||
+        chain_exists(SYS_IP6TABLES, "nat", "NET_BYPASS")) {
+        return bypass_present_native();
     }
     return 0;
 }
 
 int box_watchers_alive(const char *scripts_dir) {
     (void)scripts_dir;
-    return proc_exists_matching_cmdline("box_monitor", "addr") &&
-           proc_exists_matching_cmdline("box_guard", "guard");
+    return proc_exists_matching_argv("box_monitor", "addr") &&
+           proc_exists_matching_argv("box_guard", "guard");
 }
 
 static void resolve_default_scripts_dir(char *out, size_t out_size) {
