@@ -156,6 +156,8 @@ cleanup_transient_state() {
           "${state_dir}"/net.addr.sig \
           "${state_dir}"/hosts_inotify.lock \
           "${state_dir}"/boot_stable.flag \
+          "${state_dir}"/boot_stable.flock \
+          "${state_dir}"/net_sync.flock \
           "${state_dir}"/events_monitor.flock \
           "${state_dir}"/addr_monitor.flock \
           "${state_dir}"/guard_monitor.flock \
@@ -219,6 +221,7 @@ run_full_recovery() {
 
     watcher_stop_all
     stop_by_pattern "${bin_dir}/box_monitor [t]haw"
+    stop_by_pattern "${bin_dir}/box_monitor [n]et-sync"
     stop_by_pattern "${scripts_dir}/[b]ox.event"
     stop_by_pattern "${scripts_dir}/[n]et.event"
     stop_by_pattern "${scripts_dir}/[n]et.control"

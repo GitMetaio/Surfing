@@ -19,6 +19,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "net_sync.h"
 
 #ifndef EVENTS_MODULE_DIR
 #define EVENTS_MODULE_DIR "/data/adb/modules/Surfing"
@@ -70,6 +71,8 @@ static char g_run_path[PATH_MAX] = "/data/adb/box_bll/run";
 static char g_state_dir[PATH_MAX] = "/dev/.surfing";
 static char g_bin_name[64] = "clash";
 static int g_disable_present = -1;
+static int g_events_lock_fd = -1;
+static int g_events_inotify_fd = -1;
 
 static watch_target_t g_targets[TARGET_COUNT];
 
@@ -246,13 +249,32 @@ static void sync_disable_state(watch_target_t *target, int force_emit) {
     }
 }
 
-static int spawn_handler(watch_target_t *target) {
+static void close_parent_event_fds(void) {
+    if (g_events_lock_fd >= 0) {
+        close(g_events_lock_fd);
+        g_events_lock_fd = -1;
+    }
+    if (g_events_inotify_fd >= 0) {
+        close(g_events_inotify_fd);
+        g_events_inotify_fd = -1;
+    }
+    for (size_t i = 0; i < SESSION_WATCH_COUNT; i++) {
+        if (g_session_watches[i].pidfd >= 0) {
+            close(g_session_watches[i].pidfd);
+            g_session_watches[i].pidfd = -1;
+        }
+    }
+}
+
+static int spawn_handler(int target_idx, watch_target_t *target) {
     pid_t pid = fork();
     if (pid < 0) return -1;
     if (pid == 0) {
         signal(SIGTERM, SIG_DFL);
         signal(SIGINT, SIG_DFL);
         signal(SIGHUP, SIG_DFL);
+        signal(SIGPIPE, SIG_IGN);
+        close_parent_event_fds();
 
         int devnull = open("/dev/null", O_RDWR);
         if (devnull >= 0) {
@@ -261,6 +283,22 @@ static int spawn_handler(watch_target_t *target) {
             dup2(devnull, STDERR_FILENO);
             if (devnull > STDERR_FILENO) close(devnull);
         }
+
+        if (target_idx == TARGET_NET) {
+            int rc = box_net_sync_run(g_scripts_dir, 0);
+            _exit(rc == 0 ? 0 : 1);
+        }
+
+        if (target_idx == TARGET_RT_TABLES) {
+            if (!box_net_control_needed(g_scripts_dir)) {
+                _exit(0);
+            }
+        }
+
+        if (!target->script || !target->script[0]) {
+            _exit(1);
+        }
+        signal(SIGPIPE, SIG_DFL);
 
         char script_path[PATH_MAX];
         snprintf(script_path, sizeof(script_path), "%s/%s", g_scripts_dir, target->script);
@@ -329,7 +367,9 @@ static void ensure_watches(int inotify_fd, int *missing) {
             } else if (i == TARGET_MODULE) {
                 sync_disable_state(target, 1);
             } else if (i == TARGET_HOSTS) {
-                schedule_event(target, 'e', 1, "");
+                if (!box_watchers_alive(g_scripts_dir)) {
+                    schedule_event(target, 'e', 1, "");
+                }
             } else {
                 schedule_event(target, 'w', 10, "");
             }
@@ -369,7 +409,9 @@ static void handle_target_event(int idx, watch_target_t *target, uint32_t mask, 
             }
             return;
         }
-        schedule_event(target, event, 1, name);
+        if (!box_watchers_alive(g_scripts_dir)) {
+            schedule_event(target, event, 1, name);
+        }
         return;
     }
 
@@ -386,7 +428,9 @@ static void handle_target_event(int idx, watch_target_t *target, uint32_t mask, 
             }
             return;
         }
-        schedule_event(target, event, 1, name);
+        if (!box_watchers_alive(g_scripts_dir)) {
+            schedule_event(target, event, 1, name);
+        }
         return;
     }
 
@@ -421,7 +465,9 @@ static int handle_inotify(int inotify_fd) {
 
             if (ev->mask & IN_Q_OVERFLOW) {
                 sync_disable_state(&g_targets[TARGET_MODULE], 1);
-                schedule_event(&g_targets[TARGET_HOSTS], 'e', 1, "");
+                if (!box_watchers_alive(g_scripts_dir)) {
+                    schedule_event(&g_targets[TARGET_HOSTS], 'e', 1, "");
+                }
                 schedule_event(&g_targets[TARGET_NET], 'w', 10, "");
                 schedule_event(&g_targets[TARGET_RT_TABLES], 'w', 10, "");
                 continue;
@@ -466,7 +512,7 @@ static void init_targets(void) {
         .child = -1,
     };
     g_targets[TARGET_NET] = (watch_target_t){
-        .script = "net.event",
+        .script = NULL,
         .path = EVENTS_NET_DIR,
         .is_dir = 1,
         .mask = file_mask,
@@ -731,12 +777,15 @@ int box_events_main(void) {
 
     int lock_fd = acquire_lock();
     if (lock_fd < 0) return 0;
+    g_events_lock_fd = lock_fd;
 
     int inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (inotify_fd < 0) {
         close(lock_fd);
+        g_events_lock_fd = -1;
         return 1;
     }
+    g_events_inotify_fd = inotify_fd;
 
     int missing = 0;
     ensure_watches(inotify_fd, &missing);
@@ -753,7 +802,7 @@ int box_events_main(void) {
             watch_target_t *target = &g_targets[i];
             if (target->child < 0 && target->pending && now >= target->deadline_ms) {
                 target->pending = 0;
-                if (spawn_handler(target) < 0) {
+                if (spawn_handler(i, target) < 0) {
                     target->pending = 1;
                     target->deadline_ms = now + WATCH_RETRY_MS;
                 }
@@ -917,7 +966,9 @@ int box_events_main(void) {
         }
     }
     close(inotify_fd);
+    g_events_inotify_fd = -1;
     close(lock_fd);
+    g_events_lock_fd = -1;
     return 0;
 }
 

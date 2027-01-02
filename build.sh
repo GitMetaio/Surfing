@@ -25,6 +25,7 @@ MONITOR_SRC_DIR="box_bll/src/box_monitor"
 THAW_SRC="${MONITOR_SRC_DIR}/thaw.c"
 ADDR_SRC="${MONITOR_SRC_DIR}/addr.c"
 EVENTS_SRC="${MONITOR_SRC_DIR}/events.c"
+NET_SYNC_SRC="${MONITOR_SRC_DIR}/net_sync.c"
 DISPATCH_SRC="${MONITOR_SRC_DIR}/main.c"
 MONITOR_DST="box_bll/bin/box_monitor"
 
@@ -203,14 +204,17 @@ if ! "$WAKE_CC" $MONITOR_CFLAGS -c \
    ! "$WAKE_CC" $MONITOR_CFLAGS -c \
         -o "$MONITOR_OBJ_DIR/addr.o" "$ADDR_SRC" ||
    ! "$WAKE_CC" $MONITOR_CFLAGS -c \
-        -o "$MONITOR_OBJ_DIR/events.o" "$EVENTS_SRC"; then
+        -o "$MONITOR_OBJ_DIR/events.o" "$EVENTS_SRC" ||
+   ! "$WAKE_CC" $MONITOR_CFLAGS -c \
+        -o "$MONITOR_OBJ_DIR/net_sync.o" "$NET_SYNC_SRC"; then
     rm -rf "$MONITOR_OBJ_DIR"
     echo "Error: box_monitor build failed."
     exit 1
 fi
 if ! "$WAKE_CC" -Os -s -static -std=c11 -Wno-format-truncation \
         -o "$MONITOR_DST" "$DISPATCH_SRC" \
-        "$MONITOR_OBJ_DIR/thaw.o" "$MONITOR_OBJ_DIR/addr.o" "$MONITOR_OBJ_DIR/events.o"; then
+        "$MONITOR_OBJ_DIR/thaw.o" "$MONITOR_OBJ_DIR/addr.o" \
+        "$MONITOR_OBJ_DIR/events.o" "$MONITOR_OBJ_DIR/net_sync.o"; then
     rm -rf "$MONITOR_OBJ_DIR"
     echo "Error: box_monitor link failed."
     exit 1

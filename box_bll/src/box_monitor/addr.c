@@ -23,7 +23,7 @@
 #include <time.h>
 #include <unistd.h>
 
-void box_escape_app_cgroup(void);
+#include "net_sync.h"
 
 #define DEBOUNCE_MS 1000
 #define MAX_WAIT_MS 3000
@@ -34,13 +34,13 @@ static char g_scripts_dir[PATH_MAX] = "/data/adb/box_bll/scripts";
 static char g_box_path[PATH_MAX] = "/data/adb/box_bll";
 static char g_state_dir[PATH_MAX] = "/dev/.surfing";
 
-static int g_enable_ctr = 0;
 static int g_lo_ifindex = 0;
+static int g_lock_fd = -1;
+static int g_netlink_fd = -1;
 static int g_pending = 0;
 static long long g_pending_since_ms = 0;
 static long long g_deadline_ms = 0;
 static pid_t g_child = -1;
-static int g_child_stage = 0;
 
 static void on_signal(int sig) {
     (void)sig;
@@ -109,9 +109,6 @@ static void load_config(void) {
     rewind(f);
     while (getline(&line, &len, f) > 0) {
         parse_config_line(line, "state_dir", g_state_dir, sizeof(g_state_dir));
-        char value[32] = {0};
-        parse_config_line(line, "enable_network_service_control", value, sizeof(value));
-        if (strcmp(value, "true") == 0) g_enable_ctr = 1;
     }
     free(line);
     fclose(f);
@@ -208,7 +205,7 @@ static int event_is_relevant(const struct nlmsghdr *nlh) {
 }
 
 static int handle_netlink(int fd) {
-    char buf[8192];
+    _Alignas(struct nlmsghdr) char buf[8192];
     for (;;) {
         ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
         if (n < 0) {
@@ -234,13 +231,23 @@ static int handle_netlink(int fd) {
     }
 }
 
-static int spawn_sync(int stage) {
+static int spawn_sync(void) {
     pid_t pid = fork();
     if (pid < 0) return -1;
     if (pid == 0) {
         signal(SIGTERM, SIG_DFL);
         signal(SIGINT, SIG_DFL);
         signal(SIGHUP, SIG_DFL);
+        signal(SIGPIPE, SIG_IGN);
+
+        if (g_lock_fd >= 0) {
+            close(g_lock_fd);
+            g_lock_fd = -1;
+        }
+        if (g_netlink_fd >= 0) {
+            close(g_netlink_fd);
+            g_netlink_fd = -1;
+        }
 
         int devnull = open("/dev/null", O_RDWR);
         if (devnull >= 0) {
@@ -250,26 +257,20 @@ static int spawn_sync(int stage) {
             if (devnull > STDERR_FILENO) close(devnull);
         }
 
-        char path[PATH_MAX];
-        char *argv[4];
-        if (stage == 0) {
-            snprintf(path, sizeof(path), "%s/net.event", g_scripts_dir);
-            argv[0] = path;
-            argv[1] = "w";
-            argv[2] = "netlink:addr";
-            argv[3] = NULL;
-        } else {
+        int rc = box_net_sync_run(g_scripts_dir, 1);
+
+        if (box_net_control_needed(g_scripts_dir)) {
+            signal(SIGPIPE, SIG_DFL);
+            char path[PATH_MAX];
             snprintf(path, sizeof(path), "%s/net.control", g_scripts_dir);
-            argv[0] = path;
-            argv[1] = "w";
-            argv[2] = NULL;
+            char *argv[] = { path, "w", NULL };
+            execv(path, argv);
+            _exit(127);
         }
-        execv(path, argv);
-        _exit(127);
+        _exit(rc == 0 ? 0 : 1);
     }
 
     g_child = pid;
-    g_child_stage = stage;
     return 0;
 }
 
@@ -281,9 +282,6 @@ static void reap_child(void) {
     if (r == 0) return;
 
     g_child = -1;
-    if (g_child_stage == 0 && g_enable_ctr) {
-        if (spawn_sync(1) == 0) return;
-    }
     if (g_pending) {
         schedule_pending();
     }
@@ -306,13 +304,16 @@ int box_addr_main(void) {
 
     int lock_fd = acquire_lock();
     if (lock_fd < 0) return 0;
+    g_lock_fd = lock_fd;
 
     g_lo_ifindex = (int)if_nametoindex("lo");
     int netlink_fd = open_netlink();
     if (netlink_fd < 0) {
         close(lock_fd);
+        g_lock_fd = -1;
         return 1;
     }
+    g_netlink_fd = netlink_fd;
 
     while (!g_stop) {
         reap_child();
@@ -322,7 +323,7 @@ int box_addr_main(void) {
             if (now >= g_deadline_ms) {
                 g_pending = 0;
                 g_pending_since_ms = 0;
-                if (spawn_sync(0) < 0) {
+                if (spawn_sync() < 0) {
                     g_pending = 1;
                     g_pending_since_ms = now_ms();
                     g_deadline_ms = g_pending_since_ms + 1000;
@@ -363,6 +364,8 @@ int box_addr_main(void) {
         waitpid(g_child, NULL, 0);
     }
     close(netlink_fd);
+    g_netlink_fd = -1;
     close(lock_fd);
+    g_lock_fd = -1;
     return 0;
 }
