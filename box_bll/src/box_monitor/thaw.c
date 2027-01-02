@@ -53,6 +53,9 @@ static int __system_property_get(const char *name, char *value) {
 #define WAKE_UNLOCK_PATH "/sys/power/wake_unlock"
 #endif
 #define WAKE_LOCK_SECONDS 3
+#ifndef WAKE_LOCK_NAME
+#define WAKE_LOCK_NAME "surfing_thaw"
+#endif
 
 typedef struct {
     long long uid;
@@ -87,7 +90,8 @@ static char g_box_path[PATH_MAX] = "/data/adb/box_bll";
 static char g_run_path[PATH_MAX] = "/data/adb/box_bll/run";
 static char g_state_dir[PATH_MAX] = "/dev/.surfing";
 static char g_pid_path[PATH_MAX];
-static int g_lock_fd = -1;
+static int g_wake_lock_active = 0;
+static long long g_wake_lock_expire_ms = 0;
 
 static sum_entry *g_sums;
 static size_t g_sums_count;
@@ -149,47 +153,66 @@ static void sleep_until_ms(long long deadline_ms) {
     }
 }
 
-static void release_wake_lock_name(const char *name) {
-    int fd = open(WAKE_UNLOCK_PATH, O_WRONLY | O_CLOEXEC);
-    if (fd < 0) return;
+static int write_wake_lock_file(const char *path) {
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+
     char buf[96];
-    int n = snprintf(buf, sizeof(buf), "%s\n", name);
-    if (n > 0) {
-        ssize_t ignored = write(fd, buf, (size_t)n);
-        (void)ignored;
+    int n = snprintf(buf, sizeof(buf), "%s\n", WAKE_LOCK_NAME);
+    if (n <= 0 || (size_t)n >= sizeof(buf)) {
+        close(fd);
+        return -1;
     }
+
+    size_t off = 0;
+    while (off < (size_t)n) {
+        ssize_t w = write(fd, buf + off, (size_t)n - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (w == 0) break;
+        off += (size_t)w;
+    }
+    int ok = (off == (size_t)n);
     close(fd);
+    return ok ? 0 : -1;
+}
+
+static void maybe_release_wake_lock(int force) {
+    if (!g_wake_lock_active) return;
+    if (!force && boot_millis() < g_wake_lock_expire_ms) return;
+
+    int attempts = force ? 3 : 1;
+    for (int i = 0; i < attempts; i++) {
+        if (write_wake_lock_file(WAKE_UNLOCK_PATH) == 0) {
+            g_wake_lock_active = 0;
+            g_wake_lock_expire_ms = 0;
+            return;
+        }
+        if (i + 1 < attempts) {
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 20 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
+        }
+    }
+    if (!force) {
+        g_wake_lock_expire_ms = boot_millis() + POLL_INTERVAL_MS;
+    }
 }
 
 static void hold_wake_lock_briefly(void) {
-    static unsigned long seq;
-    char name[64];
-    snprintf(name, sizeof(name), "surfing_thaw_%d_%lu", (int)getpid(), ++seq);
+    long long expire_ms = boot_millis() + (long long)WAKE_LOCK_SECONDS * 1000;
 
-    int fd = open(WAKE_LOCK_PATH, O_WRONLY | O_CLOEXEC);
-    if (fd < 0) return;
-    char buf[96];
-    int n = snprintf(buf, sizeof(buf), "%s\n", name);
-    if (n <= 0 || write(fd, buf, (size_t)n) != (ssize_t)n) {
-        close(fd);
+    if (g_wake_lock_active) {
+        if (expire_ms > g_wake_lock_expire_ms) {
+            g_wake_lock_expire_ms = expire_ms;
+        }
         return;
     }
-    close(fd);
 
-    pid_t pid = fork();
-    if (pid < 0) {
-        release_wake_lock_name(name);
-        return;
-    }
-    if (pid == 0) {
-        if (g_lock_fd >= 0) close(g_lock_fd);
-        char cmd[192];
-        snprintf(cmd, sizeof(cmd),
-                 "/system/bin/sleep %d; echo %s > " WAKE_UNLOCK_PATH,
-                 WAKE_LOCK_SECONDS, name);
-        execl("/system/bin/sh", "sh", "-c", cmd, (char *)NULL);
-        release_wake_lock_name(name);
-        _exit(0);
+    if (write_wake_lock_file(WAKE_LOCK_PATH) == 0) {
+        g_wake_lock_active = 1;
+        g_wake_lock_expire_ms = expire_ms;
     }
 }
 
@@ -660,7 +683,6 @@ int box_thaw_main(void) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
-    signal(SIGCHLD, SIG_IGN);
 
     load_config();
     if (!is_coloros()) return 0;
@@ -671,7 +693,7 @@ int box_thaw_main(void) {
 
     int lock_fd = acquire_lock();
     if (lock_fd < 0) return 0;
-    g_lock_fd = lock_fd;
+    (void)write_wake_lock_file(WAKE_UNLOCK_PATH);
 
     int warmup = 2;
 
@@ -704,11 +726,17 @@ int box_thaw_main(void) {
         }
         if (warmup > 0) warmup--;
 
-        sleep_until_ms(boot_millis() + POLL_INTERVAL_MS);
+        maybe_release_wake_lock(0);
+
+        long long next_ms = boot_millis() + POLL_INTERVAL_MS;
+        if (g_wake_lock_active && g_wake_lock_expire_ms < next_ms) {
+            next_ms = g_wake_lock_expire_ms;
+        }
+        sleep_until_ms(next_ms);
     }
 
+    maybe_release_wake_lock(1);
     close(lock_fd);
-    g_lock_fd = -1;
     if (g_pid_path[0]) unlink(g_pid_path);
     return 0;
 }

@@ -52,6 +52,10 @@ thaw_monitor_supported() {
     [ -n "$(getprop ro.build.version.oplusrom 2>/dev/null)" ]
 }
 
+thaw_release_wake_lock() {
+    echo "surfing_thaw" > /sys/power/wake_unlock 2>/dev/null || true
+}
+
 start_thaw_monitor() {
     local pids
     thaw_monitor_supported || return 0
@@ -60,6 +64,7 @@ start_thaw_monitor() {
         log Info "ColorOS thaw already running, PID ${pids}."
         return 0
     fi
+    thaw_release_wake_lock
     rm -f "${state_dir}/thaw_monitor.pid" 2>/dev/null
     log Info "Starting ColorOS thaw."
     if [ -x "${box_path}/bin/setsid" ]; then
@@ -83,6 +88,7 @@ stop_thaw_monitor() {
     pids=$(thaw_monitor_pids)
     if [ -z "${pid}" ] && [ -z "${pids}" ]; then
         rm -f "${pid_file}" 2>/dev/null
+        thaw_release_wake_lock
         return 0
     fi
     log Warn "Stopping ColorOS thaw."
@@ -105,6 +111,7 @@ stop_thaw_monitor() {
         log Error "Failed to stop ColorOS thaw."
         return 1
     fi
+    thaw_release_wake_lock
     log Info "ColorOS thaw stopped."
     return 0
 }

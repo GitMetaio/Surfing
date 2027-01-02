@@ -219,6 +219,7 @@ run_full_recovery() {
 
     watcher_stop_all
     stop_by_pattern "${bin_dir}/box_monitor [t]haw"
+    echo "surfing_thaw" > /sys/power/wake_unlock 2>/dev/null || true
     stop_by_pattern "${scripts_dir}/[b]ox.event"
     stop_by_pattern "${scripts_dir}/[n]et.event"
     stop_by_pattern "${scripts_dir}/[n]et.control"
